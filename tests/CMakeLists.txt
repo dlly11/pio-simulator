@@ -23,7 +23,7 @@ function(pio_sim_test_warnings target)
     endif()
 endfunction()
 
-foreach(t test_pio_sim test_pio_asm test_pio_gpio test_pio_clk test_pio_dma)
+foreach(t test_pio_sim test_pio_asm test_pio_gpio test_pio_clk test_pio_dma test_pio_dma_invariants)
     add_executable(${t} ${t}.c)
     target_link_libraries(${t} PRIVATE pio_sim unity)
     pio_sim_test_warnings(${t})
