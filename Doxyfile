@@ -11,7 +11,8 @@ INPUT                  = README.md CONTRIBUTING.md CHANGELOG.md \
                          docs/model.md docs/assembler.md examples/README.md \
                          tests/hardware/README.md lib/include lib/config
 FILE_PATTERNS          = *.h
-USE_MDFILE_AS_MAINPAGE = README.md
+# A bare filename also matches the example and hardware guides in Doxygen 1.9.
+USE_MDFILE_AS_MAINPAGE = ./README.md
 # Keep links from the example guide usable offline.
 HTML_EXTRA_FILES       = examples/example.h \
                          examples/01_blink.c \
