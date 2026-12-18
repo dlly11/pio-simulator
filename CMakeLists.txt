@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.21)
-project(pio_sim VERSION 0.2.1 LANGUAGES C)
+project(pio_sim VERSION 0.2.2 LANGUAGES C)
 
 include(GNUInstallDirs)
 
@@ -9,8 +9,8 @@ include(GNUInstallDirs)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 # Build as strict ISO C11 (-std=c11), not the -std=gnu11 default, so a GNU-only
-# extension is caught here rather than by a stricter downstream/MSVC toolchain —
-# the "pure C11" invariant the README and CHANGELOG advertise.
+# extension is caught here rather than by a stricter downstream/MSVC toolchain.
+# This is the "pure C11" invariant the README and CHANGELOG advertise.
 set(CMAKE_C_EXTENSIONS OFF)
 
 # Target chip: RP2040 (PIO version 0) or RP2350 (PIO version 1, a superset).
@@ -50,7 +50,7 @@ target_include_directories(pio_sim
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/lib/src)
 
-# PUBLIC: the public headers gate their enum/prototype surface on this macro, so
+# PUBLIC: the public headers gate their enums and prototypes on this macro, so
 # consumers must compile against the same value the library was built with.
 target_compile_definitions(pio_sim PUBLIC PIO_SIM_PIO_VERSION=${PIO_SIM_PIO_VERSION})
 
@@ -97,7 +97,7 @@ if(PIO_SIM_BUILD_DOCS)
             COMMENT "Generating API documentation (Doxygen) into docs/html"
             VERBATIM)
     else()
-        message(STATUS "Doxygen not found — the 'docs' target is unavailable")
+        message(STATUS "Doxygen not found; the 'docs' target is unavailable")
     endif()
 endif()
 
