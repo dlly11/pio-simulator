@@ -3,6 +3,7 @@ PROJECT_NAME           = pio_sim
 PROJECT_BRIEF          = "RP2040 and RP2350 PIO simulator and assembler"
 OUTPUT_DIRECTORY       = docs
 GENERATE_LATEX         = NO
+HAVE_DOT               = NO
 OPTIMIZE_OUTPUT_FOR_C  = YES
 JAVADOC_AUTOBRIEF      = YES
 TYPEDEF_HIDES_STRUCT   = YES
