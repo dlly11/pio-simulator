@@ -1,0 +1,9 @@
+; The asymmetric pattern makes a one-clock shift visible.
+.program drive_wave
+    set pins, 1 [2]
+    set pins, 0 [3]
+    set pins, 1 [1]
+    set pins, 0 [6]
+
+.program capture_wave
+    in pins, 1

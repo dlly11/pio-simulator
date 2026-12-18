@@ -1,0 +1,3 @@
+.program bad
+.out 1 auto 0
+nop

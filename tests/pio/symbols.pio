@@ -1,0 +1,11 @@
+.pio_version rp2040
+.define *WIDTH 4
+.program symbol_names
+    .define * CONSTANT 1
+PuBliC entry:
+    set x, WIDTH
+*loop:
+    in pins, CONSTANT
+    jmp x--, loop
+    wait 0 gpio, 3
+    jmp, entry

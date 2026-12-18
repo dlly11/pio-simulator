@@ -1,0 +1,2 @@
+.program bad
+nop [1][2]

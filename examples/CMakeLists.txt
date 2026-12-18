@@ -1,26 +1,27 @@
 # SPDX-License-Identifier: MIT
-# Reference example programs. Each file is a standalone main() linked against
-# pio_sim; enable with -DPIO_SIM_BUILD_EXAMPLES=ON. They are built and run in CI
-# so they never drift from the public API.
 set(PIO_SIM_EXAMPLES
     01_blink
     02_fifo_echo
     03_uart_tx
     04_ws2812
     05_spi_dma
-    06_chip_bus)
+    06_chip_bus
+    07_uart_rx
+    08_i2c
+    09_irq_sync
+    10_logic_analyser
+    12_waveform
+    13_unit_test)
+if(PIO_SIM_PIO_VERSION GREATER 0)
+    list(APPEND PIO_SIM_EXAMPLES 11_rp2350)
+endif()
 
 foreach(example ${PIO_SIM_EXAMPLES})
     add_executable(${example} ${example}.c)
     target_link_libraries(${example} PRIVATE pio_sim)
-    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-        # Hold the reference programs to the library's full warning set so API
-        # misuse (e.g. -Wconversion) can't slip through the examples.
-        target_compile_options(${example} PRIVATE ${PIO_SIM_WARNING_FLAGS})
-        # Match the library: warnings are errors only for a standalone build, so
-        # embedders on a different compiler aren't broken by its warning set.
-        if(PROJECT_IS_TOP_LEVEL)
-            target_compile_options(${example} PRIVATE -Werror)
-        endif()
+    pio_sim_warnings(${example})
+    if(PIO_SIM_BUILD_TESTS)
+        add_test(NAME example_${example} COMMAND ${example})
+        set_tests_properties(example_${example} PROPERTIES LABELS "examples" TIMEOUT 10)
     endif()
 endforeach()

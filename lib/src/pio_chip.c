@@ -4,6 +4,7 @@
  */
 
 #include "pio_chip.h"
+#include <stddef.h>
 
 void pio_chip_init(pio_chip_t *c)
 {
@@ -30,12 +31,9 @@ void pio_chip_run(pio_chip_t *c, uint64_t n)
     }
 }
 
-/* Non-const container pointer: this hands back a *mutable* interior block
- * (callers configure and drive it), so a const parameter would force a
- * cast-away-const that -Wcast-qual rightly rejects. */
 pio_sim_t *pio_chip_pio(pio_chip_t *c, uint8_t index)
 {
-    return &c->blocks[index % PIO_SIM_NUM_PIO];
+    return c != NULL && index < PIO_SIM_NUM_PIO ? &c->blocks[index] : NULL;
 }
 
 uint64_t pio_chip_ticks_to_ns(const pio_chip_t *c, uint64_t ticks)

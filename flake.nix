@@ -23,6 +23,7 @@
             ninja
             gcc # the CI matrix also builds with gcc
             gcovr
+            jq
             git
             doxygen # API-reference generator (the `docs` target / Pages workflow)
           ];

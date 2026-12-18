@@ -1,0 +1,3 @@
+.program bad
+.mov_status txfifo missing < 2
+nop

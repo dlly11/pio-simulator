@@ -1,0 +1,3 @@
+.program bad
+.clock_div 2e3
+nop

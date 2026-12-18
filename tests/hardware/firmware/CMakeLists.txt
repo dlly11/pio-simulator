@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+cmake_minimum_required(VERSION 3.21)
+if(NOT PICO_SDK_PATH)
+    set(PICO_SDK_PATH "$ENV{PICO_SDK_PATH}")
+endif()
+include("${PICO_SDK_PATH}/external/pico_sdk_import.cmake")
+project(pio_wave_reference LANGUAGES C CXX ASM)
+pico_sdk_init()
+
+add_executable(pio_wave_reference main.c)
+target_include_directories(pio_wave_reference PRIVATE ..)
+target_link_libraries(pio_wave_reference PRIVATE pico_stdlib hardware_pio)
+pico_generate_pio_header(pio_wave_reference "${CMAKE_CURRENT_SOURCE_DIR}/../wave.pio")
+pico_enable_stdio_uart(pio_wave_reference 1)
+pico_enable_stdio_usb(pio_wave_reference 0)
+pico_add_extra_outputs(pio_wave_reference)

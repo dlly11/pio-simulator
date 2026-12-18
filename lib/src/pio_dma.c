@@ -1,32 +1,14 @@
-/*
- * SPDX-License-Identifier: MIT
- * pio_dma.c: RP2040/RP2350-style DMA controller model. See pio_dma.h for the
- * behavioural contract and the documented simplifications.
- *
- * A pure client of the simulator's public FIFO API: FIFO endpoints move data
- * through pio_sim_sm_put / pio_sim_sm_get, so the engine composes with any
- * mixture of standalone blocks and shared-pad groups.
- */
-
+/* SPDX-License-Identifier: MIT */
 #include "pio_dma.h"
 
+#include "pio_dma_internal.h"
 #include "pio_sim_internal.h"
 
 #include <stddef.h>
 #include <string.h>
 
-/* PIO-side DREQ levels (kept in pio_sim.h for standalone use). */
-bool pio_sim_sm_is_dreq_tx(const pio_sim_t *pio, uint8_t sm)
-{
-    return !pio_sim_sm_is_tx_fifo_full(pio, sm);
-}
-bool pio_sim_sm_is_dreq_rx(const pio_sim_t *pio, uint8_t sm)
-{
-    return !pio_sim_sm_is_rx_fifo_empty(pio, sm);
-}
-
-#define CH_IDX(ch) ((uint8_t)((ch) % PIO_SIM_DMA_NUM_CHANNELS))
-#define LINE_IDX(l) ((uint8_t)((l) % PIO_SIM_DMA_NUM_IRQS))
+#define CH_IDX(ch) pio_checked_index((ch), PIO_SIM_DMA_NUM_CHANNELS)
+#define LINE_IDX(l) pio_checked_index((l), PIO_SIM_DMA_NUM_IRQS)
 /* Bit mask of implemented channels (NUM_CHANNELS is 12/16, always < 32). */
 #define CH_VALID_MASK (((uint32_t)1U << PIO_SIM_DMA_NUM_CHANNELS) - 1U)
 
@@ -34,19 +16,24 @@ bool pio_sim_sm_is_dreq_rx(const pio_sim_t *pio, uint8_t sm)
 
 pio_dma_addr_t pio_dma_addr_mem(void *p)
 {
-    pio_dma_addr_t a = {PIO_DMA_ADDR_MEM, (unsigned char *)p, 0, 0};
+    pio_dma_addr_t a = {PIO_DMA_ADDR_MEM, (unsigned char *)p, 0, 0, 0};
     return a;
 }
 
 pio_dma_addr_t pio_dma_addr_txf(uint8_t pio_index, uint8_t sm)
 {
-    pio_dma_addr_t a = {PIO_DMA_ADDR_PIO_TXF, NULL, pio_index, sm};
+    pio_dma_addr_t a = {PIO_DMA_ADDR_PIO_TXF, NULL, pio_index, sm, 0};
     return a;
 }
 
 pio_dma_addr_t pio_dma_addr_rxf(uint8_t pio_index, uint8_t sm)
 {
-    pio_dma_addr_t a = {PIO_DMA_ADDR_PIO_RXF, NULL, pio_index, sm};
+    return pio_dma_addr_rxf_offset(pio_index, sm, 0);
+}
+
+pio_dma_addr_t pio_dma_addr_rxf_offset(uint8_t pio_index, uint8_t sm, uint8_t offset)
+{
+    pio_dma_addr_t a = {PIO_DMA_ADDR_PIO_RXF, NULL, pio_index, sm, offset};
     return a;
 }
 
@@ -72,17 +59,52 @@ dma_channel_config pio_dma_channel_get_default_config(uint8_t ch)
     dma_channel_config c;
     (void)memset(&c, 0, sizeof(c));
     c.data_size = DMA_SIZE_32;
-    c.incr_read = true;
-    c.incr_write = false;
+    c.read_update = DMA_ADDRESS_UPDATE_INCREMENT;
     c.chain_to = CH_IDX(ch); /* self: no chain */
     c.treq_sel = PIO_DMA_TREQ_FORCE;
     return c;
 }
 
-/* ── SDK-named config mutators ─────────────────────────────────────────────── */
+uint32_t dma_encode_transfer_count(uint32_t count)
+{
+#if PIO_SIM_HAS_DMA_MODES
+    return count & 0x0FFFFFFFU;
+#else
+    return count;
+#endif
+}
 
-void channel_config_set_read_increment(dma_channel_config *c, bool incr) { c->incr_read = incr; }
-void channel_config_set_write_increment(dma_channel_config *c, bool incr) { c->incr_write = incr; }
+#if PIO_SIM_HAS_DMA_MODES
+uint32_t dma_encode_transfer_count_with_self_trigger(uint32_t count)
+{
+    return 0x10000000U | dma_encode_transfer_count(count);
+}
+
+uint32_t dma_encode_endless_transfer_count(void) { return UINT32_MAX; }
+#endif
+
+void channel_config_set_read_address_update_type(dma_channel_config *c,
+                                                 dma_address_update_type_t mode)
+{
+    c->read_update = mode;
+}
+
+void channel_config_set_write_address_update_type(dma_channel_config *c,
+                                                  dma_address_update_type_t mode)
+{
+    c->write_update = mode;
+}
+
+void channel_config_set_read_increment(dma_channel_config *c, bool incr)
+{
+    c->read_update = incr ? DMA_ADDRESS_UPDATE_INCREMENT : DMA_ADDRESS_UPDATE_NONE;
+}
+
+void channel_config_set_write_increment(dma_channel_config *c, bool incr)
+{
+    c->write_update = incr ? DMA_ADDRESS_UPDATE_INCREMENT : DMA_ADDRESS_UPDATE_NONE;
+}
+
 void channel_config_set_dreq(dma_channel_config *c, uint8_t dreq) { c->treq_sel = dreq; }
 void channel_config_set_chain_to(dma_channel_config *c, uint8_t chain_to)
 {
@@ -121,6 +143,57 @@ void channel_config_set_high_priority(dma_channel_config *c, bool high_priority)
 void channel_config_set_sniff_enable(dma_channel_config *c, bool sniff_enable)
 {
     c->sniff_en = sniff_enable;
+}
+
+static bool valid_lane(const pio_dma_addr_t *addr, pio_dma_size_t size)
+{
+    if (addr->byte_offset == 0U) {
+        return true;
+    }
+    return addr->kind == PIO_DMA_ADDR_PIO_RXF && ((size == DMA_SIZE_8 && addr->byte_offset < 4U) ||
+                                                  (size == DMA_SIZE_16 && addr->byte_offset == 2U));
+}
+
+static bool valid_endpoint(const pio_dma_t *d, const pio_dma_addr_t *addr, bool write)
+{
+    if (addr->kind == PIO_DMA_ADDR_MEM) {
+        return addr->mem != NULL;
+    }
+    return addr->kind == (write ? PIO_DMA_ADDR_PIO_TXF : PIO_DMA_ADDR_PIO_RXF) &&
+           addr->sm < PIO_SIM_NUM_SM && addr->pio_index < d->pio_count &&
+           d->pio[addr->pio_index] != NULL;
+}
+
+bool pio_dma_channel_try_configure(pio_dma_t *d, uint8_t ch, const dma_channel_config *c,
+                                   pio_dma_addr_t write_addr, pio_dma_addr_t read_addr,
+                                   uint32_t trans_count, bool trigger)
+{
+    if (d == NULL || c == NULL || ch >= PIO_SIM_DMA_NUM_CHANNELS || d->ch[ch].busy ||
+        (unsigned)c->data_size > (unsigned)DMA_SIZE_32 || c->ring_size > 15U ||
+        c->chain_to >= PIO_SIM_DMA_NUM_CHANNELS || !valid_lane(&read_addr, c->data_size) ||
+        !valid_lane(&write_addr, c->data_size) || !valid_endpoint(d, &write_addr, true) ||
+        !valid_endpoint(d, &read_addr, false)) {
+        return false;
+    }
+#if PIO_SIM_HAS_DMA_MODES
+    uint32_t mode = trans_count >> 28U;
+    if (mode > 1U && mode != 15U) {
+        return false;
+    }
+    const unsigned max_update = DMA_ADDRESS_UPDATE_DECREMENT;
+#else
+    const unsigned max_update = DMA_ADDRESS_UPDATE_INCREMENT;
+#endif
+    if ((unsigned)c->read_update > max_update || (unsigned)c->write_update > max_update) {
+        return false;
+    }
+    uint8_t block = c->treq_sel / 8U;
+    if (c->treq_sel > PIO_DMA_TREQ_FORCE ||
+        (c->treq_sel < PIO_DMA_TREQ_TIMER(0) && (block >= d->pio_count || d->pio[block] == NULL))) {
+        return false;
+    }
+    pio_dma_channel_configure(d, ch, c, write_addr, read_addr, trans_count, trigger);
+    return true;
 }
 
 void pio_dma_channel_configure(pio_dma_t *d, uint8_t ch, const dma_channel_config *c,
@@ -163,16 +236,25 @@ void pio_dma_start_channel_mask(pio_dma_t *d, uint32_t mask)
             continue;
         }
         pio_dma_channel_t *chan = &d->ch[c];
-        if (chan->trans_count_reload == 0U) {
+        if (!chan->en || chan->busy) {
+            continue;
+        }
+#if PIO_SIM_HAS_DMA_MODES
+        chan->count_mode = (uint8_t)(chan->trans_count_reload >> 28U);
+        if (chan->count_mode > 1U && chan->count_mode != 15U) {
+            continue; /* reserved mode */
+        }
+#endif
+        chan->trans_count = dma_encode_transfer_count(chan->trans_count_reload);
+        if (chan->trans_count == 0U) {
             /* NULL trigger: the channel does not start. In IRQ_QUIET mode
              * this is the moment the deferred completion IRQ fires (the
              * control-block chain termination idiom). */
-            if (chan->ctrl.irq_quiet) {
+            if (chan->trans_count_reload == 0U && chan->ctrl.irq_quiet) {
                 dma_raise_irq(d, c);
             }
             continue;
         }
-        chan->trans_count = chan->trans_count_reload;
         chan->busy = true;
     }
 }
@@ -209,7 +291,7 @@ void pio_dma_channel_set_callback(pio_dma_t *d, uint8_t ch, pio_dma_callback_t f
 void pio_dma_timer_set_fraction(pio_dma_t *d, uint8_t timer, uint16_t numerator,
                                 uint16_t denominator)
 {
-    timer = (uint8_t)(timer % PIO_SIM_DMA_NUM_TIMERS);
+    timer = pio_checked_index(timer, PIO_SIM_DMA_NUM_TIMERS);
     d->timer[timer].num = numerator;
     d->timer[timer].den = denominator;
     d->timer[timer].accum = 0;
@@ -228,109 +310,6 @@ static void dma_timers_tick(pio_dma_t *d)
             d->timer[t].credit = true; /* level request; not accumulated */
         }
     }
-}
-
-/* ── Sniffer ───────────────────────────────────────────────────────────────── */
-
-void pio_dma_sniffer_enable(pio_dma_t *d, uint8_t ch, pio_dma_sniff_calc_t mode,
-                            bool force_channel_enable)
-{
-    d->sniff.en = true;
-    d->sniff.chan = CH_IDX(ch);
-    d->sniff.calc = (uint8_t)mode;
-    if (force_channel_enable) {
-        d->ch[CH_IDX(ch)].ctrl.sniff_en = true;
-    }
-}
-
-void pio_dma_sniffer_disable(pio_dma_t *d) { d->sniff.en = false; }
-
-void pio_dma_sniffer_set_output_invert_enabled(pio_dma_t *d, bool invert)
-{
-    d->sniff.out_inv = invert;
-}
-
-void pio_dma_sniffer_set_output_reverse_enabled(pio_dma_t *d, bool reverse)
-{
-    d->sniff.out_rev = reverse;
-}
-
-void pio_dma_sniffer_set_data_accumulator(pio_dma_t *d, uint32_t seed_value)
-{
-    d->sniff.data = seed_value;
-}
-
-uint32_t pio_dma_sniffer_get_data_accumulator(const pio_dma_t *d)
-{
-    uint32_t v = d->sniff.data;
-    if (d->sniff.out_rev) {
-        v = pio_reverse32(v);
-    }
-    if (d->sniff.out_inv) {
-        v = ~v;
-    }
-    return v;
-}
-
-static uint32_t crc_update_msb(uint32_t crc, uint8_t byte, uint32_t poly, uint8_t width)
-{
-    uint32_t top = (uint32_t)1U << (width - 1U);
-    crc ^= (uint32_t)byte << (width - 8U);
-    for (uint8_t b = 0; b < 8U; b++) {
-        crc = ((crc & top) != 0U) ? ((crc << 1U) ^ poly) : (crc << 1U);
-    }
-    return (width == 32U) ? crc : (crc & (((uint32_t)1U << width) - 1U));
-}
-
-static uint32_t crc_update_lsb(uint32_t crc, uint8_t byte, uint32_t poly)
-{
-    crc ^= byte;
-    for (uint8_t b = 0; b < 8U; b++) {
-        crc = ((crc & 1U) != 0U) ? ((crc >> 1U) ^ poly) : (crc >> 1U);
-    }
-    return crc;
-}
-
-/* Feed one transferred element (its low `bytes` bytes) into SNIFF_DATA. */
-static void dma_sniff(pio_dma_t *d, uint32_t value, uint8_t bytes)
-{
-    uint32_t crc = d->sniff.data;
-    /* Only the low `bytes` bytes of the element are transferred; mask off the
-     * high bytes so SUM/EVEN honour the transfer width like the CRC modes (which
-     * already fold exactly `bytes` bytes). Without this, a sub-word FIFO source
-     * leaks its high bytes into the accumulator. */
-    uint32_t mask = (bytes >= 4U) ? 0xFFFFFFFFU : (uint32_t)(((uint32_t)1U << (8U * bytes)) - 1U);
-    value &= mask;
-    switch (d->sniff.calc) {
-    case (uint8_t)PIO_DMA_SNIFF_CRC32:
-        for (uint8_t i = 0; i < bytes; i++) {
-            crc = crc_update_msb(crc, (uint8_t)(value >> (8U * i)), 0x04C11DB7U, 32);
-        }
-        break;
-    case (uint8_t)PIO_DMA_SNIFF_CRC32R:
-        for (uint8_t i = 0; i < bytes; i++) {
-            crc = crc_update_lsb(crc, (uint8_t)(value >> (8U * i)), 0xEDB88320U);
-        }
-        break;
-    case (uint8_t)PIO_DMA_SNIFF_CRC16:
-        for (uint8_t i = 0; i < bytes; i++) {
-            crc = crc_update_msb(crc, (uint8_t)(value >> (8U * i)), 0x1021U, 16);
-        }
-        break;
-    case (uint8_t)PIO_DMA_SNIFF_CRC16R:
-        for (uint8_t i = 0; i < bytes; i++) {
-            crc = crc_update_lsb(crc & 0xFFFFU, (uint8_t)(value >> (8U * i)), 0x8408U);
-        }
-        break;
-    case (uint8_t)PIO_DMA_SNIFF_EVEN:
-        crc ^= value; /* per-bit-lane even parity accumulate */
-        break;
-    case (uint8_t)PIO_DMA_SNIFF_SUM:
-    default:
-        crc += value;
-        break;
-    }
-    d->sniff.data = crc;
 }
 
 /* ── Transfer engine ───────────────────────────────────────────────────────── */
@@ -365,55 +344,36 @@ static bool dma_endpoints_ready(const pio_dma_t *d, const pio_dma_channel_t *cha
 {
     const pio_dma_addr_t *r = &chan->read_addr;
     const pio_dma_addr_t *w = &chan->write_addr;
-    if (r->kind == PIO_DMA_ADDR_PIO_RXF) {
-        if ((r->pio_index >= d->pio_count) || (d->pio[r->pio_index] == NULL) ||
-            !pio_sim_sm_is_dreq_rx(d->pio[r->pio_index], r->sm)) {
-            return false;
-        }
-    }
-    if (w->kind == PIO_DMA_ADDR_PIO_TXF) {
-        if ((w->pio_index >= d->pio_count) || (d->pio[w->pio_index] == NULL) ||
-            !pio_sim_sm_is_dreq_tx(d->pio[w->pio_index], w->sm)) {
-            return false;
-        }
-    }
-    /* Reading a TXF or writing an RXF is a configuration error: never ready. */
-    if ((r->kind == PIO_DMA_ADDR_PIO_TXF) || (w->kind == PIO_DMA_ADDR_PIO_RXF)) {
-        return false;
-    }
-    /* A NULL memory endpoint (e.g. pio_dma_addr_mem(NULL)) would fault the
-     * transfer's byte copy, so treat it as never ready instead. */
-    if (((r->kind == PIO_DMA_ADDR_MEM) && (r->mem == NULL)) ||
-        ((w->kind == PIO_DMA_ADDR_MEM) && (w->mem == NULL))) {
-        return false;
-    }
-    return true;
+    return valid_lane(r, chan->ctrl.data_size) && valid_lane(w, chan->ctrl.data_size) &&
+           valid_endpoint(d, r, false) && valid_endpoint(d, w, true) &&
+           (r->kind == PIO_DMA_ADDR_MEM || pio_sim_sm_is_dreq_rx(d->pio[r->pio_index], r->sm)) &&
+           (w->kind == PIO_DMA_ADDR_MEM || pio_sim_sm_is_dreq_tx(d->pio[w->pio_index], w->sm));
 }
 
-/* Advance a MEM cursor by one element, honouring the ring if it applies to
- * this side. The wrap is address-aligned (the low ring_size bits wrap within
- * the naturally aligned window), exactly like CHx_CTRL RING, so the buffer
- * must be 2^ring_size aligned, as on hardware. */
-static void dma_advance(pio_dma_addr_t *a, bool incr, uint8_t ring_size, bool ring_applies,
+/* Model the address register with unsigned arithmetic. A final decrement
+ * may leave the register one element below the buffer, never dereferenced. */
+static void dma_advance(pio_dma_addr_t *a, dma_address_update_type_t mode, uint8_t ring_size,
                         uint8_t bytes)
 {
-    if ((a->kind != PIO_DMA_ADDR_MEM) || !incr) {
+    if (a->kind != PIO_DMA_ADDR_MEM || mode == DMA_ADDRESS_UPDATE_NONE) {
         return;
     }
-    /* Hardware RING_SIZE is a 4-bit field (0..15); guard the shift so a bogus
-     * value can't invoke UB (shift >= the pointer width). Out-of-range means
-     * "no wrap" rather than crashing. */
-    if (ring_applies && (ring_size != 0U) && (ring_size < (uint8_t)(sizeof(uintptr_t) * 8U))) {
-        /* Address-aligned wrap, expressed as a signed pointer adjustment so
-         * there is no integer-to-pointer cast: move the cursor by the delta of
-         * its low bits within the window (negative when it wraps to the base). */
-        uintptr_t mask = ((uintptr_t)1U << ring_size) - 1U;
-        uintptr_t low = (uintptr_t)a->mem & mask;
-        uintptr_t next = (low + bytes) & mask;
-        a->mem += (ptrdiff_t)next - (ptrdiff_t)low;
-    } else {
-        a->mem += bytes;
+    uintptr_t current = (uintptr_t)a->mem;
+    uintptr_t next = current + bytes;
+#if PIO_SIM_HAS_DMA_MODES
+    if (mode == DMA_ADDRESS_UPDATE_DECREMENT) {
+        next = current - bytes;
+    } else if (mode == DMA_ADDRESS_UPDATE_INCREMENT_BY_TWO) {
+        next += bytes;
     }
+#endif
+    if (ring_size > 0U && ring_size <= 15U) {
+        uintptr_t mask = ((uintptr_t)1U << ring_size) - 1U;
+        next = (current & ~mask) | (next & mask);
+    }
+    /* The address register can point one element before a reverse transfer. */
+    /* NOLINTNEXTLINE(performance-no-int-to-ptr) */
+    a->mem = (unsigned char *)next;
 }
 
 static uint32_t dma_bswap(uint32_t v, uint8_t bytes)
@@ -444,13 +404,14 @@ static void dma_transfer_one(pio_dma_t *d, uint8_t c)
         }
     } else {
         (void)pio_sim_sm_get(d->pio[chan->read_addr.pio_index], chan->read_addr.sm, &v);
+        v >>= 8U * chan->read_addr.byte_offset;
     }
 
     if (chan->ctrl.bswap) {
         v = dma_bswap(v, bytes);
     }
     if (d->sniff.en && chan->ctrl.sniff_en && (d->sniff.chan == c)) {
-        dma_sniff(d, v, bytes);
+        pio_dma_sniff(d, d->sniff.bswap ? dma_bswap(v, bytes) : v, bytes);
     }
 
     /* Write the low `bytes` bytes back little-endian (host-order-independent). */
@@ -460,13 +421,20 @@ static void dma_transfer_one(pio_dma_t *d, uint8_t c)
             wr[i] = (unsigned char)(v >> (8U * i));
         }
     } else {
+        /* RP2040 2.1.4 / RP2350 12.6: replicate narrow bus writes only
+         * after sniffing the selected lanes. This also covers RXF to TXF. */
+        if (bytes == 1U) {
+            v = (v & 0xFFU) * 0x01010101U;
+        } else if (bytes == 2U) {
+            v = (v & 0xFFFFU) * 0x00010001U;
+        }
         (void)pio_sim_sm_put(d->pio[chan->write_addr.pio_index], chan->write_addr.sm, v);
     }
 
-    dma_advance(&chan->read_addr, chan->ctrl.incr_read, chan->ctrl.ring_size, !chan->ctrl.ring_sel,
-                bytes);
-    dma_advance(&chan->write_addr, chan->ctrl.incr_write, chan->ctrl.ring_size, chan->ctrl.ring_sel,
-                bytes);
+    dma_advance(&chan->read_addr, chan->ctrl.read_update,
+                chan->ctrl.ring_sel ? 0 : chan->ctrl.ring_size, bytes);
+    dma_advance(&chan->write_addr, chan->ctrl.write_update,
+                chan->ctrl.ring_sel ? chan->ctrl.ring_size : 0, bytes);
 
     /* Consume a timer credit if that is what paced us. */
     uint8_t treq = chan->ctrl.treq_sel;
@@ -475,14 +443,21 @@ static void dma_transfer_one(pio_dma_t *d, uint8_t c)
         d->timer[treq - PIO_DMA_TREQ_TIMER(0)].credit = false;
     }
 
+    if (chan->count_mode == 15U) {
+        return;
+    }
     chan->trans_count--;
     if (chan->trans_count == 0U) {
+        uint8_t chain = chan->ctrl.chain_to;
         chan->busy = false;
+        if (chan->count_mode == 1U) {
+            pio_dma_start_channel_mask(d, UINT32_C(1) << c);
+        }
         if (!chan->ctrl.irq_quiet) {
             dma_raise_irq(d, c);
         }
-        if ((chan->ctrl.chain_to != c) && (chan->ctrl.chain_to < PIO_SIM_DMA_NUM_CHANNELS)) {
-            pio_dma_start_channel_mask(d, (uint32_t)1U << chan->ctrl.chain_to);
+        if (chain != c && chain < PIO_SIM_DMA_NUM_CHANNELS) {
+            pio_dma_start_channel_mask(d, UINT32_C(1) << chain);
         }
     }
 }
@@ -493,22 +468,40 @@ static bool dma_channel_ready(const pio_dma_t *d, uint8_t c)
     return chan->en && chan->busy && dma_treq_ready(d, chan) && dma_endpoints_ready(d, chan);
 }
 
+/* HIGH_PRIORITY gives every ready high channel one slot per round, then
+ * one slot to the next ready normal channel. Empty slots cost no ticks. */
+static bool issue_high(pio_dma_t *d)
+{
+    while (d->high_next < PIO_SIM_DMA_NUM_CHANNELS) {
+        uint8_t c = d->high_next++;
+        if (d->ch[c].ctrl.high_priority && dma_channel_ready(d, c)) {
+            dma_transfer_one(d, c);
+            return true;
+        }
+    }
+    return false;
+}
+
 bool pio_dma_tick(pio_dma_t *d)
 {
     dma_timers_tick(d);
-    /* One transfer per tick, whole controller: scan high-priority channels
-     * round-robin first, then normal priority (see pio_dma.h). */
-    for (uint8_t pass = 0; pass < 2U; pass++) {
-        bool want_hp = (pass == 0U);
-        for (uint8_t i = 0; i < PIO_SIM_DMA_NUM_CHANNELS; i++) {
-            uint8_t c = (uint8_t)((d->rr_next + i) % PIO_SIM_DMA_NUM_CHANNELS);
-            if ((d->ch[c].ctrl.high_priority == want_hp) && dma_channel_ready(d, c)) {
-                dma_transfer_one(d, c);
-                d->rr_next = (uint8_t)((c + 1U) % PIO_SIM_DMA_NUM_CHANNELS);
-                return true;
-            }
+    bool partial_round = d->high_next != 0U;
+    if (issue_high(d)) {
+        return true;
+    }
+    d->high_next = 0;
+    for (uint8_t i = 0; i < PIO_SIM_DMA_NUM_CHANNELS; i++) {
+        uint8_t c = (uint8_t)((d->rr_next + i) % PIO_SIM_DMA_NUM_CHANNELS);
+        if (!d->ch[c].ctrl.high_priority && dma_channel_ready(d, c)) {
+            d->rr_next = (uint8_t)((c + 1U) % PIO_SIM_DMA_NUM_CHANNELS);
+            dma_transfer_one(d, c);
+            return true;
         }
     }
+    if (partial_round && issue_high(d)) {
+        return true;
+    }
+    d->high_next = 0;
     return false;
 }
 

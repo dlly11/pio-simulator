@@ -5,9 +5,37 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased] (0.3.0)
 
-_Nothing yet._
+### Fixed
+
+- Match SDK shift defaults, restart and init semantics. Correct stalled forced
+  instructions, autopull timing, nonblocking pulls and debug flags.
+- Commit IRQ and GPIO writes across machines at clock boundaries. Preserve
+  output latches across mux changes and model per-block input latency.
+- Correct RP2350 pad reset, isolation, narrow DMA writes, mixed-priority
+  arbitration, reflected CRC input, byte swapping and parity.
+- Check chip-specific crystal and PLL limits. Preserve fractional clock
+  rates during time conversion and saturate results that exceed 64 bits.
+- Handle more pioasm syntax, symbol scope and invalid directives. Test
+  encodings, configuration and rejections against the SDK assembler.
+
+### Added
+
+- Program placement and removal, SM claims, checked setup, GPIO initialisation
+  and opt-in strict index validation. Check host access to indexed RX slots.
+- Scheduled inputs, stall reports, breakpoints, disassembly, cycle traces,
+  VCD output and a Pico/Pico 2 timing comparison.
+- RP2350 DMA count and address modes, RX FIFO byte offsets, and examples
+  for UART RX, I²C, IRQ synchronisation, capture, PIO v1 and unit tests.
+
+### Changed
+
+- Single-source IRQ enables now take an SDK source index.
+- The layouts of `pio_sm_t` and `dma_channel_config` changed.
+- Versioned CMake requests must match the package's major and minor versions.
+- A checkout without Unity builds the library by default. Explicitly enabled
+  tests still require the submodule.
 
 ## [0.2.2] - 2026-08-29
 

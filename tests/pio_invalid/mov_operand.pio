@@ -1,0 +1,2 @@
+.program bad
+mov x, y, osr

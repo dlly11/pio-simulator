@@ -1,0 +1,13 @@
+.program configtest
+.in 32 left auto 12
+.out 6 right auto 16
+.set 3
+.fifo tx
+.mov_status txfifo<4
+.clock_div 2.502
+.side_set 1 opt
+.origin 4
+public start: nop
+.wrap_target
+    nop side 1
+.wrap

@@ -24,12 +24,7 @@ static void test_pll_rejects_vco_out_of_range(void)
 {
     /* Below the per-chip floor: 12 MHz × 16 = 192 MHz VCO. */
     TEST_ASSERT_EQUAL_INT(PIO_CLK_ERR_VCO_RANGE, pio_clk_configure_pll(&clk, 1, 16, 1, 1));
-#if PIO_SIM_PIO_VERSION >= 1
-    /* 12 × 40 = 480 MHz: legal on RP2350 (min 400), illegal on RP2040. */
-    TEST_ASSERT_EQUAL_INT(PIO_CLK_OK, pio_clk_configure_pll(&clk, 1, 40, 4, 1));
-#else
     TEST_ASSERT_EQUAL_INT(PIO_CLK_ERR_VCO_RANGE, pio_clk_configure_pll(&clk, 1, 40, 4, 1));
-#endif
     /* Above 1600 MHz: 12 × 140 = 1680 MHz. */
     pio_clk_init_default(&clk);
     TEST_ASSERT_EQUAL_INT(PIO_CLK_ERR_VCO_RANGE, pio_clk_configure_pll(&clk, 1, 140, 6, 2));
@@ -99,6 +94,55 @@ static void test_ticks_to_ns_exact_and_rounded(void)
 #endif
 }
 
+static void test_chip_specific_limits(void)
+{
+    clk.bypass_pll = true;
+    clk.xosc_hz = PIO_SIM_XOSC_MAX_HZ + 1U;
+    TEST_ASSERT_EQUAL_INT(PIO_CLK_ERR_XOSC_RANGE, pio_clk_validate(&clk));
+    clk.xosc_hz = PIO_SIM_XOSC_MAX_HZ;
+    TEST_ASSERT_EQUAL_INT(PIO_CLK_OK, pio_clk_validate(&clk));
+    clk.xosc_hz = 12000000;
+    TEST_ASSERT_EQUAL_INT(PIO_CLK_ERR_SYS_RANGE, pio_clk_configure_pll(&clk, 1, 125, 5, 1));
+    TEST_ASSERT_TRUE(clk.bypass_pll);
+#if PIO_SIM_PIO_VERSION >= 1
+    clk.xosc_hz = 32000000;
+    TEST_ASSERT_EQUAL_INT(PIO_CLK_OK, pio_clk_configure_pll(&clk, 2, 75, 4, 2));
+    TEST_ASSERT_EQUAL_UINT64(150000000, pio_clk_sys_hz(&clk));
+#else
+    clk.xosc_hz = 14000000;
+    TEST_ASSERT_EQUAL_INT(PIO_CLK_OK, pio_clk_configure_pll(&clk, 1, 95, 5, 2));
+    TEST_ASSERT_EQUAL_UINT64(133000000, pio_clk_sys_hz(&clk));
+#endif
+    clk.xosc_hz++;
+    TEST_ASSERT_EQUAL_INT(PIO_CLK_ERR_SYS_RANGE, pio_clk_validate(&clk));
+}
+
+static void test_conversion_keeps_fractional_hertz(void)
+{
+    clk.xosc_hz = 12000001;
+    TEST_ASSERT_EQUAL_INT(PIO_CLK_OK, pio_clk_configure_pll(&clk, 2, 160, 4, 2));
+    TEST_ASSERT_EQUAL_UINT64(960000080, pio_clk_vco_hz(&clk));
+    TEST_ASSERT_EQUAL_UINT64(120000010, pio_clk_sys_hz(&clk));
+    clk.xosc_hz = 12000000;
+    TEST_ASSERT_EQUAL_INT(PIO_CLK_OK, pio_clk_configure_pll(&clk, 1, 125, 7, 2));
+    TEST_ASSERT_EQUAL_UINT64(107142857, pio_clk_sys_hz(&clk));
+    TEST_ASSERT_EQUAL_UINT64(107142858, pio_clk_ns_to_ticks(&clk, 1000000000));
+    TEST_ASSERT_EQUAL_UINT64(14000000000ULL, pio_clk_ticks_to_ns(&clk, 1500000000));
+}
+
+static void test_large_conversions_saturate(void)
+{
+    TEST_ASSERT_EQUAL_UINT64(UINT64_MAX, pio_clk_ticks_to_ns(&clk, UINT64_MAX));
+    TEST_ASSERT_EQUAL_UINT64(UINT64_MAX, pio_clk_us_to_ticks(&clk, UINT64_MAX));
+    clk.bypass_pll = true;
+    clk.xosc_hz = 1000000;
+    TEST_ASSERT_EQUAL_UINT64(UINT64_MAX, pio_clk_ticks_to_us(&clk, UINT64_MAX));
+    TEST_ASSERT_EQUAL_UINT64(UINT64_MAX / 1000U + 1U, pio_clk_ns_to_ticks(&clk, UINT64_MAX));
+    clk.clksys_div_int = PIO_SIM_CLK_SYS_DIV_INT_MAX;
+    TEST_ASSERT_EQUAL_UINT64(clk.clksys_div_int, pio_clk_ticks_to_us(&clk, 1));
+    TEST_ASSERT_EQUAL_UINT64(1, pio_clk_us_to_ticks(&clk, 1));
+}
+
 static void test_ns_to_ticks_ceils(void)
 {
 #if PIO_SIM_PIO_VERSION >= 1
@@ -142,6 +186,9 @@ int main(void)
 {
     UNITY_BEGIN();
     RUN_TEST(test_default_tree_matches_boot_firmware);
+    RUN_TEST(test_chip_specific_limits);
+    RUN_TEST(test_conversion_keeps_fractional_hertz);
+    RUN_TEST(test_large_conversions_saturate);
     RUN_TEST(test_pll_rejects_vco_out_of_range);
     RUN_TEST(test_pll_rejects_fbdiv_refdiv_postdiv);
     RUN_TEST(test_xosc_and_divider_validation);

@@ -1,0 +1,7 @@
+.define GLOBAL 2
+.program first_program
+.define public LOCAL 1
+    set x, LOCAL
+.program second_program
+.define public LOCAL 2
+    set x, (LOCAL + GLOBAL)

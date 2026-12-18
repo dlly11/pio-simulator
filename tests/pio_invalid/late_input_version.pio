@@ -1,0 +1,4 @@
+.program bad
+.in 8
+.pio_version 0
+nop

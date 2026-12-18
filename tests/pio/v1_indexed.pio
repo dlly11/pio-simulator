@@ -1,0 +1,9 @@
+.program indexed
+.pio_version rp2350
+.fifo putget
+.define SLOT 2
+    mov rxfifo [ SLOT ], isr
+    mov osr, rxfifo[(one + one)][2]
+    mov rxfifo [ y ], isr
+    mov osr,rxfifo [y]
+    wait 0 jmppin+2

@@ -61,7 +61,7 @@ static void test_ie_zero_sm_reads_zero_but_host_sees_wire(void)
     TEST_ASSERT_TRUE(pio_sim_get_pin(&pio, 4));              /* wire is high */
 
     pio_sim_pad_set_input_enable(&pio, 4, true);
-    pio_sim_run(&pio, 4);
+    pio_sim_run(&pio, 5);
     TEST_ASSERT_EQUAL_UINT32(1U, pio_sim_sm_get_x(&pio, 0)); /* now visible */
 }
 
@@ -95,7 +95,7 @@ static void test_pulls_up_down_and_float(void)
 
 static void test_buskeep_holds_last_driven_level(void)
 {
-    pio_sim_pad_set_pulls(&pio, 3, true, true); /* both = bus keeper (sim-only convenience) */
+    pio_sim_pad_set_pulls(&pio, 3, true, true); /* both = bus keeper */
     pio_sim_set_pin(&pio, 3, true);             /* drive high */
     pio_sim_run(&pio, 1);                       /* keeper latches */
     pio_sim_release_pin(&pio, 3);
@@ -152,6 +152,38 @@ static void test_functional_pad_fields_read_back(void)
     TEST_ASSERT_EQUAL_INT(PIO_GPIO_FUNC_SIO, pio_sim_gpio_get_function(&pio, 5));
 }
 
+static void test_gpio_init_routes_owner_and_preserves_pulls(void)
+{
+    pio_sim_t second;
+    pio_sim_init(&second);
+    pio_sim_t *blocks[] = {&pio, &second};
+    pio_sim_group_t group;
+    pio_sim_group_init_shared(&group, blocks, 2);
+    pio_sim_pads_reset_hw(&pio);
+    pio_sim_pad_set_output_disable(&pio, 4, true);
+    pio_sim_gpio_set_inover(&pio, 4, PIO_GPIO_OVERRIDE_HIGH);
+    pio_sim_gpio_set_outover(&pio, 4, PIO_GPIO_OVERRIDE_INVERT);
+    pio_sim_gpio_set_oeover(&pio, 4, PIO_GPIO_OVERRIDE_LOW);
+    TEST_ASSERT_FALSE(pio_sim_gpio_init(&second, PIO_SIM_NUM_PINS));
+    TEST_ASSERT_TRUE(pio_sim_gpio_init(&second, 4));
+    TEST_ASSERT_EQUAL_INT(PIO_GPIO_FUNC_PIO1, pio_sim_gpio_get_function(&pio, 4));
+    TEST_ASSERT_EQUAL_INT(PIO_GPIO_OVERRIDE_NORMAL, pio_sim_gpio_get_inover(&pio, 4));
+    TEST_ASSERT_EQUAL_INT(PIO_GPIO_OVERRIDE_NORMAL, pio_sim_gpio_get_outover(&pio, 4));
+    TEST_ASSERT_EQUAL_INT(PIO_GPIO_OVERRIDE_NORMAL, pio_sim_gpio_get_oeover(&pio, 4));
+    TEST_ASSERT_TRUE(pio_sim_pad_get_input_enable(&pio, 4));
+    TEST_ASSERT_FALSE(pio_sim_pad_get_output_disable(&pio, 4));
+#if PIO_SIM_HAS_PAD_ISO
+    TEST_ASSERT_FALSE(pio_sim_pad_get_iso(&pio, 4));
+#endif
+    bool up, down;
+    pio_sim_pad_get_pulls(&pio, 4, &up, &down);
+    TEST_ASSERT_TRUE(down);
+    TEST_ASSERT_FALSE(up);
+    drive_pin_high(&second, 4);
+    pio_sim_group_tick(&group);
+    TEST_ASSERT_TRUE(pio_sim_get_pin(&pio, 4));
+}
+
 static void test_pads_reset_hw_matches_datasheet(void)
 {
     pio_sim_pads_reset_hw(&pio);
@@ -159,9 +191,11 @@ static void test_pads_reset_hw_matches_datasheet(void)
     TEST_ASSERT_TRUE(pio_sim_pad_get_schmitt(&pio, 0));
     TEST_ASSERT_FALSE(pio_sim_pad_get_slew_fast(&pio, 0));
 #if PIO_SIM_HAS_PAD_ISO
-    /* Datasheet reset isolates the pads: even an external drive is the wire's
-     * only driver, and PIO inputs are gated until ISO is released. */
+    TEST_ASSERT_TRUE(pio_sim_pad_get_iso(&pio, 5));
+    TEST_ASSERT_FALSE(pio_sim_pad_get_input_enable(&pio, 5));
     pio_sim_pad_set_iso(&pio, 5, false);
+#else
+    TEST_ASSERT_TRUE(pio_sim_pad_get_input_enable(&pio, 5));
 #endif
     /* PDE=1 at reset: an undriven pin reads low (not floating-undefined). */
     TEST_ASSERT_FALSE(pio_sim_get_pin(&pio, 5));
@@ -170,7 +204,29 @@ static void test_pads_reset_hw_matches_datasheet(void)
 }
 
 #if PIO_SIM_HAS_PAD_ISO
-static void test_iso_freezes_output_and_gates_input(void)
+static void test_iso_latches_control_but_input_stays_live(void)
+{
+    pio_sim_pad_set_pulls(&pio, 0, true, false);
+    pio_sim_pad_set_iso(&pio, 0, true);
+    pio_sim_pad_set_pulls(&pio, 0, false, true);
+    pio_sim_pad_set_input_enable(&pio, 0, false);
+    TEST_ASSERT_TRUE(pio_sim_get_pin(&pio, 0));
+    const uint16_t sample = pio_sim_encode_mov(PIO_MOV_DST_X, PIO_MOV_NONE, PIO_SRC_PINS);
+    for (unsigned value = 0; value < 2; value++) {
+        pio_sim_set_pin(&pio, 0, value != 0);
+        pio_sim_sync_settle(&pio);
+        pio_sim_sm_exec(&pio, 0, sample);
+        TEST_ASSERT_EQUAL_UINT32(value, pio_sim_sm_get_x(&pio, 0));
+    }
+    pio_sim_pad_set_iso(&pio, 0, false);
+    pio_sim_sync_settle(&pio);
+    pio_sim_sm_exec(&pio, 0, sample);
+    TEST_ASSERT_EQUAL_UINT32(0, pio_sim_sm_get_x(&pio, 0));
+    pio_sim_release_pin(&pio, 0);
+    TEST_ASSERT_FALSE(pio_sim_get_pin(&pio, 0));
+}
+
+static void test_iso_holds_output(void)
 {
     drive_pin_high(&pio, 6);
     pio_sim_run(&pio, 2);
@@ -265,7 +321,7 @@ static void test_input_visible_when_funcsel_is_sio(void)
     pio_sim_run(&pio, 3);
     TEST_ASSERT_EQUAL_UINT32(0U, pio_sim_sm_get_x(&pio, 0)); /* parked on wait */
     pio_sim_set_pin(&pio, 5, true);
-    pio_sim_run(&pio, 4); /* through the synchroniser, wait completes, set runs */
+    pio_sim_run(&pio, 5);
     TEST_ASSERT_EQUAL_UINT32(1U, pio_sim_sm_get_x(&pio, 0));
 }
 
@@ -368,6 +424,11 @@ static void test_oeover_forces_drive_with_no_function(void)
 
     pio_sim_gpio_set_oeover(&pio, 11, PIO_GPIO_OVERRIDE_HIGH);
     TEST_ASSERT_FALSE(pio_sim_get_pin(&pio, 11)); /* driven low by the pad now */
+    TEST_ASSERT_FALSE(pio_sim_pin_is_pio_output(&pio, 11));
+    pio_sim_gpio_set_function(&pio, 11, PIO_GPIO_FUNC_SIO);
+    TEST_ASSERT_FALSE(pio_sim_pin_is_pio_output(&pio, 11));
+    pio_sim_gpio_set_function(&pio, 11, PIO_GPIO_FUNC_PIO0);
+    TEST_ASSERT_TRUE(pio_sim_pin_is_pio_output(&pio, 11));
 
     pio_sim_gpio_set_oeover(&pio, 11, PIO_GPIO_OVERRIDE_NORMAL);
     TEST_ASSERT_TRUE(pio_sim_get_pin(&pio, 11));
@@ -381,13 +442,13 @@ static void test_inover_inverts_through_sync_and_bypass(void)
     const uint16_t prog[] = {pio_sim_encode_mov(PIO_DST_X, PIO_MOV_NONE, PIO_SRC_PINS),
                              pio_sim_encode_jmp(PIO_COND_ALWAYS, 0)};
     load_prog(prog, 2);
-    pio_sim_run(&pio, 4);
+    pio_sim_run(&pio, 5);
     TEST_ASSERT_EQUAL_UINT32(1U, pio_sim_sm_get_x(&pio, 0) & 1U);
 
     /* Same through the synchroniser bypass. */
     pio_sim_set_input_sync_bypass(&pio, (uint64_t)1U << 12U);
     pio_sim_set_pin(&pio, 12, true); /* wire high → PIO reads 0 (inverted) */
-    pio_sim_run(&pio, 1);
+    pio_sim_run(&pio, 2);
     TEST_ASSERT_EQUAL_UINT32(0U, pio_sim_sm_get_x(&pio, 0) & 1U);
     TEST_ASSERT_TRUE(pio_sim_get_pin(&pio, 12)); /* host still sees the wire */
 }
@@ -425,13 +486,13 @@ static void test_inover_high_and_low_force_the_read(void)
     /* INOVER=HIGH: the PIO reads 1 even though the wire is low. */
     pio_sim_gpio_set_inover(&pio, 14, PIO_GPIO_OVERRIDE_HIGH);
     load_prog(prog, 2);
-    pio_sim_run(&pio, 4);
+    pio_sim_run(&pio, 5);
     TEST_ASSERT_EQUAL_UINT32(1U, pio_sim_sm_get_x(&pio, 0) & 1U);
 
     /* INOVER=LOW: the PIO reads 0 even though the wire is driven high. */
     pio_sim_gpio_set_inover(&pio, 14, PIO_GPIO_OVERRIDE_LOW);
     pio_sim_set_pin(&pio, 14, true);
-    pio_sim_run(&pio, 4);
+    pio_sim_run(&pio, 5);
     TEST_ASSERT_EQUAL_UINT32(0U, pio_sim_sm_get_x(&pio, 0) & 1U);
     TEST_ASSERT_TRUE(pio_sim_get_pin(&pio, 14)); /* host still sees the high wire */
 }
@@ -470,9 +531,11 @@ int main(void)
     RUN_TEST(test_buskeep_holds_last_driven_level);
     RUN_TEST(test_analog_fields_stored_noop);
     RUN_TEST(test_functional_pad_fields_read_back);
+    RUN_TEST(test_gpio_init_routes_owner_and_preserves_pulls);
     RUN_TEST(test_pads_reset_hw_matches_datasheet);
 #if PIO_SIM_HAS_PAD_ISO
-    RUN_TEST(test_iso_freezes_output_and_gates_input);
+    RUN_TEST(test_iso_holds_output);
+    RUN_TEST(test_iso_latches_control_but_input_stays_live);
 #endif
     RUN_TEST(test_func_null_blocks_pio_output);
     RUN_TEST(test_funcsel_selects_between_shared_blocks);

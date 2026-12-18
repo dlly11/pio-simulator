@@ -1,0 +1,3 @@
+.pio_version 0
+.program bad
+wait 1 jmppin

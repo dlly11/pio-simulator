@@ -17,8 +17,6 @@ void pio_clk_init_default(pio_clk_tree_t *t)
     t->xosc_hz = 12000000U;
     t->pll_refdiv = 1;
     t->pll_fbdiv = 125; /* VCO = 1500 MHz on a 12 MHz crystal */
-    /* Boot default clk_sys: 150 MHz (RP2350) or 125 MHz (RP2040), via the
-     * platform config gate rather than a bare version check. */
     t->pll_postdiv1 = PIO_SIM_CLK_SYS_BOOT_POSTDIV1;
     t->pll_postdiv2 = 2;
     t->clksys_div_int = 1;
@@ -31,12 +29,15 @@ uint64_t pio_clk_vco_hz(const pio_clk_tree_t *t)
     if (t->pll_refdiv == 0U) {
         return 0;
     }
-    return (t->xosc_hz / t->pll_refdiv) * t->pll_fbdiv;
+    if (t->pll_fbdiv != 0U && t->xosc_hz > (UINT64_MAX - (t->pll_refdiv / 2U)) / t->pll_fbdiv) {
+        return 0;
+    }
+    return ((t->xosc_hz * t->pll_fbdiv) + (t->pll_refdiv / 2U)) / t->pll_refdiv;
 }
 
 pio_clk_err_t pio_clk_validate(const pio_clk_tree_t *t)
 {
-    if ((t->xosc_hz < 1000000ULL) || (t->xosc_hz > 15000000ULL)) {
+    if ((t->xosc_hz < 1000000ULL) || (t->xosc_hz > PIO_SIM_XOSC_MAX_HZ)) {
         return PIO_CLK_ERR_XOSC_RANGE;
     }
     if ((t->clksys_div_int == 0U) || (t->clksys_div_int > CLK_DIV_INT_MAX) ||
@@ -53,13 +54,18 @@ pio_clk_err_t pio_clk_validate(const pio_clk_tree_t *t)
     if ((t->pll_fbdiv < 16U) || (t->pll_fbdiv > 320U)) {
         return PIO_CLK_ERR_FBDIV_RANGE;
     }
-    uint64_t vco = pio_clk_vco_hz(t);
-    if ((vco < PIO_SIM_PLL_VCO_MIN_HZ) || (vco > PIO_SIM_PLL_VCO_MAX_HZ)) {
+    /* Cross-multiply to check limits before rounding fractional hertz. */
+    uint64_t vco_num = t->xosc_hz * t->pll_fbdiv;
+    if (vco_num < PIO_SIM_PLL_VCO_MIN_HZ * t->pll_refdiv ||
+        vco_num > PIO_SIM_PLL_VCO_MAX_HZ * t->pll_refdiv) {
         return PIO_CLK_ERR_VCO_RANGE;
     }
     if ((t->pll_postdiv1 < 1U) || (t->pll_postdiv1 > 7U) || (t->pll_postdiv2 < 1U) ||
         (t->pll_postdiv2 > 7U)) {
         return PIO_CLK_ERR_POSTDIV_RANGE;
+    }
+    if (vco_num > PIO_SIM_PLL_SYS_MAX_HZ * t->pll_refdiv * t->pll_postdiv1 * t->pll_postdiv2) {
+        return PIO_CLK_ERR_SYS_RANGE;
     }
     return PIO_CLK_OK;
 }
@@ -80,62 +86,99 @@ pio_clk_err_t pio_clk_configure_pll(pio_clk_tree_t *t, uint16_t refdiv, uint16_t
     return err;
 }
 
-uint64_t pio_clk_sys_hz(const pio_clk_tree_t *t)
+typedef struct {
+    uint64_t num;
+    uint64_t den;
+} clock_ratio_t;
+
+static clock_ratio_t sys_clock(const pio_clk_tree_t *t)
 {
     if (pio_clk_validate(t) != PIO_CLK_OK) {
-        return 0;
+        return (clock_ratio_t){0, 1};
     }
-    uint64_t src =
-        t->bypass_pll ? t->xosc_hz : (pio_clk_vco_hz(t) / t->pll_postdiv1 / t->pll_postdiv2);
-    /* Fractional divide, rounded to nearest: src * 2^f / (int<<f | frac).
-     * src <= 1.6 GHz and f <= 16, so the numerator fits comfortably in 64
-     * bits (< 2^47). */
-    uint64_t den = ((uint64_t)t->clksys_div_int << CLK_DIV_FRAC_BITS) | t->clksys_div_frac;
-    uint64_t num = src << CLK_DIV_FRAC_BITS;
-    return (num + (den / 2U)) / den;
+    clock_ratio_t clock = {
+        t->xosc_hz << CLK_DIV_FRAC_BITS,
+        ((uint64_t)t->clksys_div_int << CLK_DIV_FRAC_BITS) | t->clksys_div_frac,
+    };
+    if (!t->bypass_pll) {
+        clock.num *= t->pll_fbdiv;
+        clock.den *= (uint64_t)t->pll_refdiv * t->pll_postdiv1 * t->pll_postdiv2;
+    }
+    return clock;
 }
 
-/* ticks * scale / hz, rounded, avoiding overflow in the remainder term:
- * (ticks % hz) * scale stays below 2^63 (hz < 2^32, scale <= 1e9). The whole
- * term (ticks / hz) * scale would only overflow past ~10^10 seconds of ticks,
- * far beyond any simulation. hz == 0 (an invalid clock tree) returns 0. */
-static uint64_t muldiv_round(uint64_t ticks, uint64_t scale, uint64_t hz)
+uint64_t pio_clk_sys_hz(const pio_clk_tree_t *t)
 {
-    if (hz == 0U) {
-        return 0;
-    }
-    uint64_t whole = (ticks / hz) * scale;
-    uint64_t rem = (ticks % hz) * scale;
-    return whole + ((rem + (hz / 2U)) / hz);
+    clock_ratio_t clock = sys_clock(t);
+    return (clock.num + (clock.den / 2U)) / clock.den;
 }
 
-/* ceil(time * hz / scale), avoiding overflow in the remainder term:
- * (time % scale) * hz < 1e9 * 1.6e9 = 1.6e18 < 2^63. The whole term
- * (time / scale) * hz would only overflow past ~10^10 seconds. A 0 hz
- * (invalid tree) yields 0; see the sentinel note on the public wrappers. */
-static uint64_t muldiv_ceil(uint64_t time, uint64_t hz, uint64_t scale)
+/* Divide value * mul by div, using long division when the product exceeds
+ * 64 bits. The reduced clock ratios below keep 2 * remainder + mul in range. */
+static uint64_t scale_time(uint64_t value, uint64_t mul, uint64_t div, bool round_up)
 {
-    uint64_t whole = (time / scale) * hz;
-    uint64_t rem = (time % scale) * hz;
-    return whole + ((rem + scale - 1U) / scale);
+    if (div == 0U || mul == 0U) {
+        return 0;
+    }
+    uint64_t whole = 0;
+    uint64_t rem = 0;
+    if (value <= UINT64_MAX / mul) {
+        uint64_t product = value * mul;
+        whole = product / div;
+        rem = product % div;
+    } else {
+        for (uint64_t bit = UINT64_C(1) << 63U; bit != 0U; bit >>= 1U) {
+            rem = (rem * 2U) + ((value & bit) ? mul : 0U);
+            uint64_t add = rem / div;
+            rem %= div;
+            if (whole > (UINT64_MAX - add) / 2U) {
+                return UINT64_MAX;
+            }
+            whole = (whole * 2U) + add;
+        }
+    }
+    bool increment = round_up ? rem != 0U : rem >= div - rem;
+    return increment && whole < UINT64_MAX ? whole + 1U : whole;
+}
+
+static uint64_t gcd(uint64_t a, uint64_t b)
+{
+    while (b != 0U) {
+        uint64_t next = a % b;
+        a = b;
+        b = next;
+    }
+    return a;
+}
+
+static uint64_t convert(const pio_clk_tree_t *t, uint64_t value, uint64_t per_second, bool to_ticks)
+{
+    clock_ratio_t clock = sys_clock(t);
+    /* Cancel before multiplying. REF_DIV <= 10, POSTDIV1 × POSTDIV2 <= 49 and
+     * CLK_SYS_DIV is 32 bits. Even at 1 ns resolution den stays below 2^62. */
+    uint64_t common = gcd(clock.num, per_second);
+    uint64_t ticks = clock.num / common;
+    uint64_t time_units = clock.den * (per_second / common);
+    return to_ticks ? scale_time(value, ticks, time_units, true)
+                    : scale_time(value, time_units, ticks, false);
 }
 
 uint64_t pio_clk_ticks_to_ns(const pio_clk_tree_t *t, uint64_t ticks)
 {
-    return muldiv_round(ticks, 1000000000ULL, pio_clk_sys_hz(t));
+    return convert(t, ticks, 1000000000ULL, false);
 }
 
 uint64_t pio_clk_ticks_to_us(const pio_clk_tree_t *t, uint64_t ticks)
 {
-    return muldiv_round(ticks, 1000000ULL, pio_clk_sys_hz(t));
+    return convert(t, ticks, 1000000ULL, false);
 }
 
 uint64_t pio_clk_ns_to_ticks(const pio_clk_tree_t *t, uint64_t ns)
 {
-    return muldiv_ceil(ns, pio_clk_sys_hz(t), 1000000000ULL);
+    return convert(t, ns, 1000000000ULL, true);
 }
 
 uint64_t pio_clk_us_to_ticks(const pio_clk_tree_t *t, uint64_t us)
 {
-    return muldiv_ceil(us, pio_clk_sys_hz(t), 1000000ULL);
+    return convert(t, us, 1000000ULL, true);
 }

@@ -7,7 +7,7 @@
 /.direnv/
 
 # Generated Doxygen HTML (built locally or by the Pages workflow, never committed)
-/docs/
+/docs/html/
 
 # libFuzzer artifacts (a crash reproducer / discovered inputs land in the CWD)
 crash-*

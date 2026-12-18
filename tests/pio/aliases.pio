@@ -1,0 +1,14 @@
+.program aliases
+.side_set 1 optional
+public start :
+    set x, one[2]
+    set y, ZERO
+    jmp ! x 0
+    jmp ~ osre start
+    jmp x -- start
+    jmp x != y 0
+    mov x, ~ y
+    mov osr, :: isr
+    nop side 1
+    nop[1] sideset (1 - 1)
+    nop side_set 1[2]

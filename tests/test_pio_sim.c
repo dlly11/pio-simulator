@@ -110,20 +110,19 @@ static void test_out_autopull_refills(void)
     load_prog(prog, 1);
     pio_sim_sm_put(&pio, 0, 0x11);
     pio_sim_sm_put(&pio, 0, 0x22);
-    pio_sim_run(&pio, 1); /* first OUT autopulls 0x11, outputs low byte */
+    pio_sim_tick(&pio);
+    TEST_ASSERT_EQUAL_INT(PIO_STALL_REFILL, pio_sim_sm_get_stall_reason(&pio, 0));
+    pio_sim_tick(&pio);
     TEST_ASSERT_EQUAL_UINT32(0x11U, pio.sm[0].x);
-    pio_sim_run(&pio, 1); /* second OUT autopulls 0x22 */
+    TEST_ASSERT_EQUAL_UINT32(0x22U, pio_sim_sm_get_osr(&pio, 0));
+    pio_sim_tick(&pio);
     TEST_ASSERT_EQUAL_UINT32(0x22U, pio.sm[0].x);
 }
 
-/* Eager autopull: the OUT that empties the OSR refills it immediately, so the
- * next instruction sees a full OSR (the prefetched word), not an empty one. */
+/* An OUT can refill the OSR as it shifts out the previous word. */
 static void test_out_autopull_background_refill(void)
 {
-    /* Autopull is a background refill at the top of each SM cycle: the OUT
-     * that exhausts the OSR leaves it exhausted at end of tick; the refill
-     * lands before the next cycle's instruction executes, so a following MOV
-     * from OSR reads the fresh word and streaming never stalls. */
+
     sm_config_set_out_shift(&cfg, true, true, 32);
     const uint16_t prog[] = {
         pio_sim_encode_out(PIO_DST_NULL, 32), /* discard; exhausts the OSR */
@@ -132,9 +131,10 @@ static void test_out_autopull_background_refill(void)
     load_prog(prog, 2);
     pio_sim_sm_put(&pio, 0, 0xAAAAAAAAU);
     pio_sim_sm_put(&pio, 0, 0xBBBBBBBBU);
-    pio_sim_run(&pio, 1); /* OUT shifts 0xAAAA… out; OSR exhausted at end of tick */
-    TEST_ASSERT_EQUAL_UINT8(32U, pio.sm[0].osr_count);
-    pio_sim_run(&pio, 1); /* background refill, then mov x, osr reads the new word */
+    pio_sim_run(&pio, 2);
+    TEST_ASSERT_EQUAL_UINT8(0U, pio.sm[0].osr_count);
+    TEST_ASSERT_EQUAL_HEX32(0xBBBBBBBBU, pio_sim_sm_get_osr(&pio, 0));
+    pio_sim_tick(&pio);
     TEST_ASSERT_EQUAL_HEX32(0xBBBBBBBBU, pio.sm[0].x);
     TEST_ASSERT_EQUAL_UINT8(0U, pio.sm[0].osr_count); /* refilled, nothing consumed */
     TEST_ASSERT_FALSE((pio_sim_sm_get_fdebug(&pio, 0) & PIO_FDEBUG_TXSTALL) != 0U);
@@ -142,8 +142,7 @@ static void test_out_autopull_background_refill(void)
 
 static void test_out_autopull_streams_word_per_cycle(void)
 {
-    /* With a fed FIFO, back-to-back `out null, 32` sustains one word per SM
-     * cycle with no TXSTALL: the background refill lands before each OUT. */
+    /* After the initial refill, one OUT commits per cycle. */
     sm_config_set_out_shift(&cfg, true, true, 32);
     sm_config_set_wrap(&cfg, 0, 0); /* single-instruction loop */
     const uint16_t prog[] = {pio_sim_encode_out(PIO_DST_NULL, 32),
@@ -152,7 +151,7 @@ static void test_out_autopull_streams_word_per_cycle(void)
     for (uint8_t i = 0; i < 4U; i++) {
         pio_sim_sm_put(&pio, 0, i);
     }
-    pio_sim_run(&pio, 4); /* 4 OUT cycles consume all 4 words */
+    pio_sim_run(&pio, 5);
     TEST_ASSERT_TRUE(pio_sim_sm_is_tx_fifo_empty(&pio, 0));
     TEST_ASSERT_EQUAL_UINT8(32U, pio.sm[0].osr_count); /* last word fully shifted */
     TEST_ASSERT_FALSE((pio_sim_sm_get_fdebug(&pio, 0) & PIO_FDEBUG_TXSTALL) != 0U);
@@ -171,7 +170,11 @@ static void test_out_autopull_empty_then_fed_stalls_one_extra_cycle(void)
     TEST_ASSERT_TRUE(pio_sim_sm_is_stalled(&pio, 0));
     TEST_ASSERT_TRUE((pio_sim_sm_get_fdebug(&pio, 0) & PIO_FDEBUG_TXSTALL) != 0U);
     pio_sim_sm_put(&pio, 0, 0x12345678U);
-    pio_sim_run(&pio, 1); /* refill lands this cycle; the OUT retries and commits */
+    pio_sim_tick(&pio);
+    TEST_ASSERT_TRUE(pio_sim_sm_is_stalled(&pio, 0));
+    TEST_ASSERT_EQUAL_UINT8(0U, pio_sim_sm_get_pc(&pio, 0));
+    TEST_ASSERT_EQUAL_HEX32(0x12345678U, pio_sim_sm_get_osr(&pio, 0));
+    pio_sim_tick(&pio);
     TEST_ASSERT_EQUAL_HEX32(0x12345678U, pio.sm[0].x);
     TEST_ASSERT_EQUAL_UINT8(1U, pio_sim_sm_get_pc(&pio, 0)); /* moved on */
 }
@@ -187,7 +190,7 @@ static void test_register_accessors_read_back(void)
     pio_sim_run(&pio, 3);
     TEST_ASSERT_EQUAL_UINT32(5U, pio_sim_sm_get_x(&pio, 0));
     TEST_ASSERT_EQUAL_UINT32(9U, pio_sim_sm_get_y(&pio, 0));
-    TEST_ASSERT_EQUAL_UINT32(5U, pio_sim_sm_get_isr(&pio, 0)); /* shifted left 4, in 5 */
+    TEST_ASSERT_EQUAL_HEX32(0x50000000U, pio_sim_sm_get_isr(&pio, 0));
     TEST_ASSERT_EQUAL_UINT8(4U, pio_sim_sm_get_isr_count(&pio, 0));
     TEST_ASSERT_EQUAL_UINT8(32U, pio_sim_sm_get_osr_count(&pio, 0)); /* untouched: exhausted */
     TEST_ASSERT_EQUAL_UINT32(0U, pio_sim_sm_get_osr(&pio, 0));
@@ -286,11 +289,13 @@ static void test_autopull_background_refill_without_out(void)
     TEST_ASSERT_EQUAL_UINT8(0U, pio_sim_sm_get_pc(&pio, 0));
     pio_sim_sm_put(&pio, 0, 0xCAFEF00DU);
     pio_sim_sm_put(&pio, 0, 0xDEADBEEFU);
-    /* Background refill pulls 0xCAFEF00D before the jmp executes, no OUT ran. */
+    /* The first polling JMP coincides with refill. The next sees the word. */
     pio_sim_run(&pio, 1);
     TEST_ASSERT_EQUAL_HEX32(0xCAFEF00DU, pio.sm[0].osr);
     TEST_ASSERT_EQUAL_UINT8(0U, pio.sm[0].osr_count);
-    TEST_ASSERT_EQUAL_UINT8(2U, pio_sim_sm_get_pc(&pio, 0)); /* !OSRE taken */
+    TEST_ASSERT_EQUAL_UINT8(1U, pio_sim_sm_get_pc(&pio, 0));
+    pio_sim_run(&pio, 2);
+    TEST_ASSERT_EQUAL_UINT8(2U, pio_sim_sm_get_pc(&pio, 0));
     pio_sim_run(&pio, 1); /* pull: no-op barrier, must not pop 0xDEADBEEF */
     TEST_ASSERT_EQUAL_HEX32(0xCAFEF00DU, pio.sm[0].osr);
     TEST_ASSERT_EQUAL_UINT32(1U, pio.sm[0].tx.count);
@@ -311,7 +316,7 @@ static void test_pull_noop_when_autopull_osr_full(void)
     pio_sim_sm_put(&pio, 0, 0xAAAAAAAAU);
     pio_sim_sm_put(&pio, 0, 0xBBBBBBBBU);
     pio_sim_sm_put(&pio, 0, 0xCCCCCCCCU);
-    pio_sim_run(&pio, 3);
+    pio_sim_run(&pio, 4);
     TEST_ASSERT_EQUAL_HEX32(0xAAAAAAAAU, pio.sm[0].x);
     TEST_ASSERT_EQUAL_HEX32(0xBBBBBBBBU, pio.sm[0].y); /* PULL did not clobber OSR */
     TEST_ASSERT_EQUAL_UINT8(1U, pio_sim_sm_get_tx_fifo_level(&pio, 0)); /* C still queued */
@@ -334,16 +339,14 @@ static void test_pull_discards_residue_when_osr_partially_consumed(void)
     load_prog(prog, 3);
     pio_sim_sm_put(&pio, 0, 0xDEADBEA5U);
     pio_sim_sm_put(&pio, 0, 0xBBBBBBBBU);
-    pio_sim_run(&pio, 3);
+    pio_sim_run(&pio, 4);
     TEST_ASSERT_EQUAL_HEX32(0xA5U, pio.sm[0].x);            /* low 8 bits of word A  */
     TEST_ASSERT_EQUAL_HEX32(0xBBBBBBBBU, pio.sm[0].y);      /* PULL reloaded, no residue */
     TEST_ASSERT_TRUE(pio_sim_sm_is_tx_fifo_empty(&pio, 0)); /* B was consumed by PULL */
 }
 
-/* Under OUT_STICKY, an OUT whose inline-enable bit is 0 *releases* the pins (clears
- * the SM's output enable) so they fall back to the pull / float, distinct from the
- * non-sticky case, which merely holds the previous value. */
-static void test_out_sticky_releases_on_inline_disable(void)
+/* INLINE_OUT_EN gates writes to levels, not the direction latch. */
+static void test_out_sticky_deasserts_write_on_inline_disable(void)
 {
     sm_config_set_out_pins(&cfg, 0, 1);
     pio_sim_sm_set_consecutive_pindirs(&pio, 0, 0, 1, true);
@@ -353,13 +356,13 @@ static void test_out_sticky_releases_on_inline_disable(void)
     const uint16_t prog[] = {pio_sim_encode_out(PIO_DST_PINS, 2)};
     load_prog(prog, 1);
     pio_sim_sm_put(&pio, 0, 0x3U); /* 0b11: pin bit0=1, enable bit1=1 -> drive high */
-    pio_sim_sm_put(&pio, 0, 0x1U); /* 0b01: pin bit0=1, enable bit1=0 -> release     */
-    pio_sim_run(&pio, 1);
+    pio_sim_sm_put(&pio, 0, 0x1U); /* inline write suppressed */
+    pio_sim_run(&pio, 2);
     TEST_ASSERT_TRUE(pio_sim_pin_is_pio_output(&pio, 0));
     TEST_ASSERT_TRUE(pio_sim_get_pin(&pio, 0)); /* driven high */
     pio_sim_run(&pio, 1);
-    TEST_ASSERT_FALSE(pio_sim_pin_is_pio_output(&pio, 0)); /* released, no longer an output */
-    TEST_ASSERT_FALSE(pio_sim_get_pin(&pio, 0));           /* now reads the pull-down */
+    TEST_ASSERT_TRUE(pio_sim_pin_is_pio_output(&pio, 0));
+    TEST_ASSERT_TRUE(pio_sim_get_pin(&pio, 0));
 }
 
 /* Inline OUT enable: bit out_en_sel of the OUT data gates the pin write. */
@@ -373,7 +376,7 @@ static void test_out_inline_enable_gates_write(void)
     load_prog(prog, 1);
     pio_sim_sm_put(&pio, 0, 0x1U); /* 0b01: enable bit1=0 -> suppressed, pin holds 0 */
     pio_sim_sm_put(&pio, 0, 0x3U); /* 0b11: enable bit1=1 -> driven high            */
-    pio_sim_run(&pio, 1);
+    pio_sim_run(&pio, 2);
     TEST_ASSERT_FALSE(pio_sim_get_pin(&pio, 0));          /* suppressed; held low… */
     TEST_ASSERT_TRUE(pio_sim_pin_is_pio_output(&pio, 0)); /* …but still a PIO output */
     pio_sim_run(&pio, 1);
@@ -427,13 +430,8 @@ static void test_multi_sm_pin_priority_and_override(void)
     TEST_ASSERT_TRUE(pio_sim_get_pin(&pio, 4)); /* SM1 released -> SM0 high shows */
 }
 
-/* An ENABLED SM's direction claim outranks any DISABLED SM's, regardless of SM
- * number: real silicon keeps per-pin OE latches the active writer overwrites,
- * so a configured-but-parked SM must not occlude a running lower-numbered SM
- * sharing its pins (a probe's parked JTAG SMs vs its active SWD SM on one
- * SWCLK/SWDIO pair). Pre-enable pindir setup on an otherwise-unclaimed pin
- * still reaches the pad, and a claim revives at the enable edge. */
-static void test_disabled_sm_dir_claims_yield_to_enabled(void)
+/* SM_ENABLE never writes to the direction latch. */
+static void test_direction_latch_independent_of_enable(void)
 {
     /* SM1 claims pin 6 as OUTPUT, then parks (configured, never enabled). The
      * pre-enable claim reaches the pad while nothing outranks it. */
@@ -441,18 +439,15 @@ static void test_disabled_sm_dir_claims_yield_to_enabled(void)
     pio_sim_sm_set_enabled(&pio, 1, false);
     TEST_ASSERT_TRUE(pio_sim_pin_is_pio_output(&pio, 6));
 
-    /* Enabled SM0 releases pin 6 (direction input): the running SM outranks
-     * the parked one, so the pad becomes an input an external device can
-     * drive. */
+    /* A host direction write affects the block, independent of SM priority. */
     pio_sim_sm_set_enabled(&pio, 0, true);
     pio_sim_sm_set_consecutive_pindirs(&pio, 0, 6, 1, false);
     TEST_ASSERT_FALSE(pio_sim_pin_is_pio_output(&pio, 6));
     pio_sim_set_pin(&pio, 6, true); /* external drive shows through */
     TEST_ASSERT_TRUE(pio_sim_get_pin(&pio, 6));
 
-    /* Re-enabling SM1 revives its claim (higher SM wins): an output again. */
     pio_sim_sm_set_enabled(&pio, 1, true);
-    TEST_ASSERT_TRUE(pio_sim_pin_is_pio_output(&pio, 6));
+    TEST_ASSERT_FALSE(pio_sim_pin_is_pio_output(&pio, 6));
 }
 
 /* Shared helper: SM0 and SM1 both own pin 5 (drive it as output). */
@@ -671,7 +666,7 @@ static void test_in_pins_shift_left(void)
     pio_sim_set_pin(&pio, 1, true);
     const uint16_t prog[] = {pio_sim_encode_in(PIO_SRC_PINS, 4)};
     load_prog(prog, 1);
-    pio_sim_sync_settle(&pio); /* static input: skip the 2-cycle settle */
+    pio_sim_sync_settle(&pio);
     pio_sim_run(&pio, 1);
     TEST_ASSERT_EQUAL_UINT32(0x3U, pio.sm[0].isr);
     TEST_ASSERT_EQUAL_UINT8(4U, pio.sm[0].isr_count);
@@ -684,7 +679,7 @@ static void test_in_autopush_to_rx(void)
     pio_sim_set_pin(&pio, 0, true); /* sample 0x...1 each time */
     const uint16_t prog[] = {pio_sim_encode_in(PIO_SRC_PINS, 8)};
     load_prog(prog, 1);
-    pio_sim_sync_settle(&pio); /* static input: skip the 2-cycle settle */
+    pio_sim_sync_settle(&pio);
     pio_sim_run(&pio, 1);
     TEST_ASSERT_FALSE(pio_sim_sm_is_rx_fifo_empty(&pio, 0));
     uint32_t w = 0;
@@ -803,7 +798,7 @@ static void test_jmp_pin(void)
     };
     load_prog(prog, 3);
     pio_sim_set_pin(&pio, 5, true);
-    pio_sim_sync_settle(&pio); /* static input: skip the 2-cycle settle */
+    pio_sim_sync_settle(&pio);
     pio_sim_run(&pio, 2);
     TEST_ASSERT_EQUAL_UINT32(2U, pio.sm[0].y);
 }
@@ -820,7 +815,7 @@ static void test_wait_gpio_high(void)
     pio_sim_run(&pio, 5); /* stalls: pin 7 low */
     TEST_ASSERT_EQUAL_UINT32(0U, pio.sm[0].y);
     pio_sim_set_pin(&pio, 7, true);
-    pio_sim_run(&pio, 4); /* +2 cycles for the synchroniser, then WAIT + SET */
+    pio_sim_run(&pio, 5); /* synchroniser, input register, WAIT, SET */
     TEST_ASSERT_EQUAL_UINT32(1U, pio.sm[0].y);
 }
 
@@ -860,8 +855,10 @@ static void test_irq_force_sets_and_clears(void)
     TEST_ASSERT_TRUE(pio_sim_irq_get(&pio, 5));
     pio_sim_irq_force(&pio, 5, false);
     TEST_ASSERT_FALSE(pio_sim_irq_get(&pio, 5));
+#ifndef PIO_SIM_STRICT
     pio_sim_irq_force(&pio, 8, true); /* masks to flag 0 */
     TEST_ASSERT_TRUE(pio_sim_irq_get(&pio, 0));
+#endif
 }
 
 /* ── side-set / delay / clkdiv / wrap ──────────────────────────────────────── */
@@ -958,17 +955,16 @@ static void test_clkdiv_fractional_cadence(void)
     TEST_ASSERT_EQUAL_UINT8(4U, pio_sim_sm_get_pc(&pio, 0)); /* avg 2.5 over 10 ticks */
 }
 
-/* div_int == 0 encodes a divider of 65536 (plus the fraction). It must not
- * collapse to full speed when div_frac is non-zero. */
-static void test_clkdiv_int0_frac_is_65536(void)
+/* INT = 0 encodes 65536 and requires a zero fractional part. */
+static void test_clkdiv_int0_is_65536(void)
 {
     const uint16_t prog[] = {pio_sim_encode_set(PIO_DST_X, 1)};
-    sm_config_set_clkdiv_int_frac(&cfg, 0, 128); /* 65536.5 */
+    sm_config_set_clkdiv_int_frac(&cfg, 0, 0);
     load_prog(prog, 1);
-    pio_sim_run(&pio, 65536);
-    TEST_ASSERT_EQUAL_UINT32(0U, pio.sm[0].x); /* not yet: divider is 65536.5 */
-    pio_sim_run(&pio, 1);
-    TEST_ASSERT_EQUAL_UINT32(1U, pio.sm[0].x); /* fires on tick 65537 */
+    pio_sim_run(&pio, 65535);
+    TEST_ASSERT_EQUAL_UINT32(0U, pio.sm[0].x);
+    pio_sim_tick(&pio);
+    TEST_ASSERT_EQUAL_UINT32(1U, pio.sm[0].x);
 }
 
 /* The float clkdiv helper rounds to the nearest 1/256 rather than flooring,
@@ -1075,11 +1071,6 @@ static void test_tx_empty_and_irq_clear_accessors(void)
     TEST_ASSERT_FALSE(pio_sim_irq_get(&pio, 5));
 }
 
-/* ── Regression tests for review findings #1–#4 ────────────────────────────── */
-
-/* #1: an IN that crosses the autopush threshold while the RX FIFO is full must
- * stall *before* shifting. It must not shift the same source bits into the ISR
- * again on each retry. */
 static void test_in_autopush_full_does_not_reshift(void)
 {
     sm_config_set_in_pins(&cfg, 0);
@@ -1087,7 +1078,7 @@ static void test_in_autopush_full_does_not_reshift(void)
     pio_sim_set_pin(&pio, 0, true); /* each sample = 0x01 */
     const uint16_t prog[] = {pio_sim_encode_in(PIO_SRC_PINS, 8)};
     load_prog(prog, 1);
-    pio_sim_sync_settle(&pio); /* static input: skip the 2-cycle settle */
+    pio_sim_sync_settle(&pio);
 
     /* Four pushes fill the 4-deep RX FIFO; the next IN must stall. */
     pio_sim_run(&pio, 4);
@@ -1107,8 +1098,6 @@ static void test_in_autopush_full_does_not_reshift(void)
     TEST_ASSERT_EQUAL_UINT8(0U, pio.sm[0].isr_count);
 }
 
-/* #2: `irq wait` raises the flag and parks in-instruction until it is cleared;
- * it must not advance the PC on the cycle it raises. */
 static void test_irq_wait_parks_until_cleared(void)
 {
     const uint16_t prog[] = {
@@ -1219,8 +1208,6 @@ static void test_sm_is_stalled(void)
     TEST_ASSERT_FALSE(pio_sim_sm_is_stalled(&pio, 0));
 }
 
-/* #3: an instruction forced via pio_sim_sm_exec executes immediately; its delay
- * field is ignored (so the next program instruction is not held off). */
 static void test_sm_exec_ignores_delay(void)
 {
     const uint16_t prog[] = {pio_sim_encode_set(PIO_DST_Y, 1)};
@@ -1232,6 +1219,7 @@ static void test_sm_exec_ignores_delay(void)
     TEST_ASSERT_EQUAL_UINT32(1U, pio.sm[0].y);
 }
 
+#ifndef PIO_SIM_STRICT
 /* pio_sim_sm_exec must mask the sm index like every other entry point: an
  * out-of-range sm wraps to a valid slot rather than indexing past pio->sm[]
  * (the ASan/UBSan CI build turns any OOB access here into a failure). */
@@ -1244,8 +1232,8 @@ static void test_sm_exec_masks_sm_index(void)
     TEST_ASSERT_EQUAL_UINT32(9U, pio.sm[0].x);
 }
 
-/* #4: side-set drives its pins every cycle the instruction is presented,
- * including while the instruction is stalled. */
+#endif
+
 static void test_sideset_applies_while_stalled(void)
 {
     sm_config_set_sideset(&cfg, 1, false, false); /* 1 data bit, no opt */
@@ -1433,7 +1421,11 @@ static void test_sm_clkdiv_restart_resets_one_sm(void)
     pio_sim_run(&pio, 2);
     TEST_ASSERT_EQUAL_UINT32(pio.sm[0].clk_accum, pio.sm[1].clk_accum);
 
+#ifdef PIO_SIM_STRICT
+    pio_sim_sm_clkdiv_restart(&pio, 0);
+#else
     pio_sim_sm_clkdiv_restart(&pio, 4); /* index 4 masks to SM0 */
+#endif
     TEST_ASSERT_EQUAL_UINT32(0U, pio.sm[0].clk_accum);
     TEST_ASSERT_TRUE(pio.sm[1].clk_accum != 0U); /* SM1 untouched */
 }
@@ -1913,12 +1905,7 @@ static void test_group_shared_pads(void)
     TEST_ASSERT_TRUE((b.sm[0].x & 1U) != 0U);
 }
 
-/* Regression: with shared pads, a block's previous-tick pin writes must not
- * compete for same-cycle priority during a later block's tick of the next
- * cycle. B (the later, higher-priority owner) writes GPIO 0 high on tick 1
- * only; A writes it low on tick 2. A's on_tick hook, which fires after A's
- * own resolve but before B's tick, must see A's write win on tick 2, because
- * B wrote nothing that cycle. */
+/* Device hooks observe the fully resolved group on each tick. */
 static uint8_t group_seen_levels[8];
 static uint8_t group_seen_count;
 
@@ -1970,8 +1957,7 @@ static void test_group_stale_write_does_not_win_priority(void)
 
     pio_sim_group_run(&g, 3);
     TEST_ASSERT_EQUAL_UINT8(3, group_seen_count);
-    /* Tick 1: B's set lands after A's hook ran, so A saw the idle level. */
-    TEST_ASSERT_EQUAL_UINT8(0, group_seen_levels[0]);
+    TEST_ASSERT_EQUAL_UINT8(1, group_seen_levels[0]); /* B drives high. */
     /* Tick 2: only A wrote this cycle, so its low write must win even though
      * B is the higher-priority owner (B's tick-1 write is stale). */
     TEST_ASSERT_EQUAL_UINT8(0, group_seen_levels[1]);
@@ -1996,7 +1982,7 @@ static void test_pull_open_drain(void)
 
 static void test_input_sync_bypass(void)
 {
-    /* With the synchroniser bypassed, a pin change is seen the same cycle. */
+    /* Bypass removes the synchroniser, leaving the input mapping register. */
     sm_config_set_jmp_pin(&cfg, 6);
     pio_sim_set_input_sync_bypass(&pio, (uint64_t)1U << 6U);
     const uint16_t prog[] = {
@@ -2005,7 +1991,9 @@ static void test_input_sync_bypass(void)
         pio_sim_encode_set(PIO_DST_X, 1),
     };
     load_prog(prog, 3);
-    pio_sim_set_pin(&pio, 6, true); /* no sync_settle: bypass makes it immediate */
+    pio_sim_set_pin(&pio, 6, true);
+    pio_sim_run(&pio, 2);
+    TEST_ASSERT_EQUAL_UINT32(0, pio_sim_sm_get_x(&pio, 0));
     pio_sim_run(&pio, 2);
     TEST_ASSERT_EQUAL_HEX32(0x1U, pio.sm[0].x);
 }
@@ -2062,9 +2050,8 @@ static void test_fdebug_flags(void)
     TEST_ASSERT_EQUAL_UINT8(0U, pio_sim_sm_get_rx_fifo_level(&pio, 0));
 }
 
-/* FDEBUG is a sticky write-1-to-clear register: neither restart nor re-init
- * clears it (matching the SDK / silicon); only pio_sim_sm_clear_fdebug does. */
-static void test_fdebug_sticky_across_init_and_restart(void)
+/* SM_RESTART preserves FDEBUG. The SDK init routine explicitly clears it. */
+static void test_only_init_clears_fdebug(void)
 {
     const uint16_t prog[] = {
         pio_sim_encode_pull(false, true), /* blocking PULL on empty TX -> TXSTALL */
@@ -2076,10 +2063,7 @@ static void test_fdebug_sticky_across_init_and_restart(void)
 
     pio_sim_sm_restart(&pio, 0); /* restart preserves it... */
     TEST_ASSERT_TRUE((pio_sim_sm_get_fdebug(&pio, 0) & PIO_FDEBUG_TXSTALL) != 0U);
-    pio_sim_sm_init(&pio, 0, 0, &cfg); /* ...and so does a re-init */
-    TEST_ASSERT_TRUE((pio_sim_sm_get_fdebug(&pio, 0) & PIO_FDEBUG_TXSTALL) != 0U);
-
-    pio_sim_sm_clear_fdebug(&pio, 0, PIO_FDEBUG_TXSTALL); /* only WC1 clears it */
+    pio_sim_sm_init(&pio, 0, 0, &cfg);
     TEST_ASSERT_EQUAL_UINT8(0U, (uint8_t)(pio_sim_sm_get_fdebug(&pio, 0) & PIO_FDEBUG_TXSTALL));
 }
 
@@ -2171,11 +2155,9 @@ static void test_irq_enable_force_masks_invalid_bits(void)
 
 /* ── #8: input synchroniser (always-on two-cycle delay) ────────────────────── */
 
-static void test_input_sync_delays_jmp_pin_by_two_cycles(void)
+static void test_input_pipeline_delays_jmp_pin(void)
 {
-    /* A pin change is seen by the PIO two system clocks later. A self-looping
-     * `jmp pin -> escape` waits on pin 5; the loop falls through only once the
-     * delayed input reaches the PIO. */
+    /* JMP samples on every other cycle, after the input pipeline. */
     sm_config_set_jmp_pin(&cfg, 5);
     const uint16_t prog[] = {
         pio_sim_encode_jmp(PIO_COND_PIN, 2), /* if pin: jump out of the loop */
@@ -2190,7 +2172,7 @@ static void test_input_sync_delays_jmp_pin_by_two_cycles(void)
     pio_sim_set_pin(&pio, 5, true);
     pio_sim_run(&pio, 1);
     TEST_ASSERT_EQUAL_UINT32(0U, pio.sm[0].y); /* not visible yet (2-cycle lag) */
-    pio_sim_run(&pio, 4);
+    pio_sim_run(&pio, 5);
     TEST_ASSERT_EQUAL_UINT32(1U, pio.sm[0].y); /* observed after the delay */
 }
 
@@ -2221,7 +2203,7 @@ static void test_fifo_join_survives_restart(void)
     pio_sim_sm_restart(&pio, 0); /* must not revert the 8-deep join to 4+4 */
     TEST_ASSERT_EQUAL_UINT8(PIO_SIM_FIFO_MAX, pio.sm[0].rx.cap);
     TEST_ASSERT_EQUAL_UINT8(0U, pio.sm[0].tx.cap);
-    TEST_ASSERT_EQUAL_UINT8(0U, pio.sm[0].rx.count); /* contents cleared though */
+    TEST_ASSERT_EQUAL_UINT8(0U, pio.sm[0].rx.count); /* empty before restart */
 }
 
 static void test_clear_fifos(void)
@@ -2262,15 +2244,31 @@ static void test_group_enable_sm_mask_in_sync(void)
 static void test_unwritten_fetch_is_flagged(void)
 {
     const uint16_t prog[] = {pio_sim_encode_set(PIO_DST_X, 1)};
-    load_prog(prog, 1); /* loads only address 0 */
-    pio_sim_run(&pio, 1);
-    TEST_ASSERT_EQUAL_UINT64(0U, pio.unwritten_fetches); /* stays within program */
-    /* Force the PC past the loaded program; the next fetch is from unwritten
-     * memory and must be counted. */
-    sm_config_set_wrap(&cfg, 0, PIO_SIM_INSN_COUNT - 1U);
+    load_prog(prog, 1);
+    pio_sim_tick(&pio);
+    TEST_ASSERT_EQUAL_UINT64(1, pio_sim_get_cycle(&pio));
+    TEST_ASSERT_EQUAL_UINT64(0, pio_sim_get_unwritten_fetches(&pio));
     pio_sim_sm_set_pc(&pio, 0, 5);
-    pio_sim_run(&pio, 1);
-    TEST_ASSERT_TRUE(pio.unwritten_fetches > 0U);
+    pio_sim_tick(&pio);
+    TEST_ASSERT_EQUAL_UINT64(2, pio_sim_get_cycle(&pio));
+    TEST_ASSERT_EQUAL_UINT64(1, pio_sim_get_unwritten_fetches(&pio));
+}
+
+static void test_single_irq_sources_are_indices(void)
+{
+    pio_sim_set_irqn_source_enabled(&pio, 0, pis_sm0_rx_fifo_not_empty, true);
+    TEST_ASSERT_EQUAL_HEX32(PIO_INTR_SM_RXNEMPTY(0), pio_sim_get_inte(&pio, 0));
+    TEST_ASSERT_FALSE(pio_sim_get_irqn_asserted(&pio, 0));
+    pio_sim_sm_exec(&pio, 0, pio_sim_encode_push(false, true));
+    TEST_ASSERT_TRUE(pio_sim_get_irqn_asserted(&pio, 0));
+    pio_sim_set_irqn_source_enabled(&pio, 1, pis_sm3_tx_fifo_not_full, true);
+    TEST_ASSERT_EQUAL_HEX32(PIO_INTR_SM_TXNFULL(3), pio_sim_get_ints(&pio, 1));
+    pio_sim_set_irqn_source_enabled(&pio, 0, pis_interrupt3, true);
+    pio_sim_set_irqn_source_enabled(&pio, 0, pis_sm0_rx_fifo_not_empty, false);
+    TEST_ASSERT_EQUAL_HEX32(PIO_INTR_SM_IRQ(3), pio_sim_get_inte(&pio, 0));
+    TEST_ASSERT_FALSE(pio_sim_get_irqn_asserted(&pio, 0));
+    pio_sim_irq_force(&pio, 3, true);
+    TEST_ASSERT_TRUE(pio_sim_get_irqn_asserted(&pio, 0));
 }
 
 /* A caller-poked PC past the 32-word instruction memory must not index out of
@@ -2296,7 +2294,14 @@ static void test_clkdiv_float_out_of_range_clamped(void)
     sm_config_set_clkdiv(&c, -5.0F); /* negative → clamped to 1 */
     TEST_ASSERT_EQUAL_UINT16(1U, c.clkdiv_int);
     sm_config_set_clkdiv(&c, 1.0e9F); /* huge → clamped, no UB */
-    TEST_ASSERT_TRUE(c.clkdiv_int >= 1U);
+    TEST_ASSERT_EQUAL_UINT16(0U, c.clkdiv_int);
+    TEST_ASSERT_EQUAL_UINT8(0U, c.clkdiv_frac);
+    sm_config_set_clkdiv(&c, 65536.0F);
+    TEST_ASSERT_EQUAL_UINT16(0U, c.clkdiv_int);
+    TEST_ASSERT_EQUAL_UINT8(0U, c.clkdiv_frac);
+    sm_config_set_clkdiv(&c, 65535.99609375F);
+    TEST_ASSERT_EQUAL_UINT16(65535U, c.clkdiv_int);
+    TEST_ASSERT_EQUAL_UINT8(255U, c.clkdiv_frac);
 }
 
 /* ── Y-side JMP conditions (mirror the X-side paths) ────────────────────────── */
@@ -2400,7 +2405,7 @@ static void test_in_pins_shift_right(void)
     pio_sim_set_pin(&pio, 1, true); /* 4-bit sample = 0b0011 = 3 */
     const uint16_t prog[] = {pio_sim_encode_in(PIO_SRC_PINS, 4)};
     load_prog(prog, 1);
-    pio_sim_sync_settle(&pio); /* static input: skip the 2-cycle settle */
+    pio_sim_sync_settle(&pio);
     pio_sim_run(&pio, 1);
     /* right shift: isr = (isr >> 4) | (data << 28) = 3 << 28. */
     TEST_ASSERT_EQUAL_HEX32(0x30000000U, pio.sm[0].isr);
@@ -2528,7 +2533,7 @@ static void test_wait_gpio_low(void)
     pio_sim_run(&pio, 4);
     TEST_ASSERT_EQUAL_UINT32(0U, pio.sm[0].y); /* stalled while high */
     pio_sim_set_pin(&pio, 7, false);
-    pio_sim_run(&pio, 4); /* +2 synchroniser cycles, then WAIT + SET */
+    pio_sim_run(&pio, 5); /* synchroniser, input register, WAIT, SET */
     TEST_ASSERT_EQUAL_UINT32(1U, pio.sm[0].y);
 }
 
@@ -2579,8 +2584,6 @@ static void test_two_instances_are_independent(void)
     TEST_ASSERT_EQUAL_UINT64(3U, b.cycle);
     TEST_ASSERT_EQUAL_UINT64(3U, a.cycle);
 }
-
-/* ── regression pins for correct-but-previously-unexercised branches ─────────── */
 
 /* `wait 0 irq N` stalls while flag N is SET and proceeds once it is clear, and,
  * unlike `wait 1 irq`, must not clear the flag. */
@@ -2787,10 +2790,10 @@ int main(void)
     RUN_TEST(test_run_until_tx_drained_waits_for_osr);
     RUN_TEST(test_pull_noop_when_autopull_osr_full);
     RUN_TEST(test_pull_discards_residue_when_osr_partially_consumed);
-    RUN_TEST(test_out_sticky_releases_on_inline_disable);
+    RUN_TEST(test_out_sticky_deasserts_write_on_inline_disable);
     RUN_TEST(test_out_inline_enable_gates_write);
     RUN_TEST(test_multi_sm_pin_priority_and_override);
-    RUN_TEST(test_disabled_sm_dir_claims_yield_to_enabled);
+    RUN_TEST(test_direction_latch_independent_of_enable);
     RUN_TEST(test_pin_priority_same_cycle_higher_sm_wins);
     RUN_TEST(test_pindir_priority_higher_sm_wins);
     RUN_TEST(test_pin_no_sticky_last_writer_wins);
@@ -2842,7 +2845,7 @@ int main(void)
     RUN_TEST(test_delay_holds_pc);
     RUN_TEST(test_clkdiv_slows_execution);
     RUN_TEST(test_clkdiv_fractional_cadence);
-    RUN_TEST(test_clkdiv_int0_frac_is_65536);
+    RUN_TEST(test_clkdiv_int0_is_65536);
     RUN_TEST(test_clkdiv_float_rounds_to_nearest);
     RUN_TEST(test_sm_init_wraps_initial_pc);
     RUN_TEST(test_wrap_returns_to_bottom);
@@ -2861,7 +2864,9 @@ int main(void)
     RUN_TEST(test_sm_get_instr_reads_current);
     RUN_TEST(test_sm_is_stalled);
     RUN_TEST(test_sm_exec_ignores_delay);
+#ifndef PIO_SIM_STRICT
     RUN_TEST(test_sm_exec_masks_sm_index);
+#endif
     RUN_TEST(test_sideset_applies_while_stalled);
 
     RUN_TEST(test_mov_status_tx_level);
@@ -2921,19 +2926,20 @@ int main(void)
     RUN_TEST(test_input_sync_bypass);
     RUN_TEST(test_sm_mask_enabled);
     RUN_TEST(test_fdebug_flags);
-    RUN_TEST(test_fdebug_sticky_across_init_and_restart);
+    RUN_TEST(test_only_init_clears_fdebug);
     RUN_TEST(test_system_irq_lines);
     RUN_TEST(test_intr_irq_flag_routing);
     RUN_TEST(test_irq_enable_force_read_back);
     RUN_TEST(test_irq_enable_force_masks_invalid_bits);
 
-    RUN_TEST(test_input_sync_delays_jmp_pin_by_two_cycles);
+    RUN_TEST(test_input_pipeline_delays_jmp_pin);
     RUN_TEST(test_sync_settle_makes_static_input_immediate);
 
     RUN_TEST(test_fifo_join_survives_restart);
     RUN_TEST(test_clear_fifos);
     RUN_TEST(test_group_enable_sm_mask_in_sync);
     RUN_TEST(test_unwritten_fetch_is_flagged);
+    RUN_TEST(test_single_irq_sources_are_indices);
     RUN_TEST(test_two_instances_are_independent);
 
     RUN_TEST(test_irq_force_sets_and_clears);

@@ -1,0 +1,3 @@
+.program bad
+.fifo tx
+mov osr, rxfifo[1]

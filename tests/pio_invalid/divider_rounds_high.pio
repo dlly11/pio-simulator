@@ -1,0 +1,3 @@
+.program bad
+.clock_div 65535.9999
+nop

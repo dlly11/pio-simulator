@@ -1,26 +1,6 @@
-/* test_pio_dma_invariants.c — datasheet property invariants for the DMA model.
- *
- * test_pio_dma.c checks concrete scenarios (a specific ring, a specific chain,
- * a specific abort). This file checks the *invariants* those scenarios are
- * instances of, swept over element size, ring size, transfer count and
- * stop point, so a regression that only shows up at an untested combination is
- * still caught. Three properties, each straight from the RP2040/RP2350
- * datasheet's account of a channel:
- *
- *  P1  A chain of channels, between them, moves every source byte exactly once
- *      and in order — no byte dropped or duplicated at a chain boundary.
- *  P2  A ring-wrapped address never leaves its naturally aligned 2^ring_size
- *      window: bytes outside the window are never written.
- *  P3  Aborting mid-run is exact accounting: the elements the channel reports
- *      as still pending (trans_count) plus the bytes actually written back the
- *      full programmed count — a channel neither loses a completed element nor
- *      claims one it did not move.
- *
- * All three use unpaced (TREQ_FORCE) mem-to-mem transfers, which move exactly
- * one element per pio_dma_tick for a single ready channel, so "ticks" and
- * "elements moved" are the same quantity and the accounting is observable.
- */
-
+/* SPDX-License-Identifier: MIT */
+/* Sweep sizes, counts and abort points for unpaced memory transfers.
+ * Each successful tick moves one element. */
 #include "unity.h"
 
 #include "pio_chip.h"
@@ -139,7 +119,7 @@ static void ring_confines_writes(pio_dma_size_t size, uint8_t ring_size)
     TEST_ASSERT_TRUE(window >= eb); /* a window smaller than one element is degenerate */
 
     /* Overrun the window ~3x so a leak past it would land somewhere in the tail. */
-    const uint32_t count = (window / eb) * 3U + 1U;
+    const uint32_t count = ((window / eb) * 3U) + 1U;
     static _Alignas(4) unsigned char src[256];
     for (uint32_t i = 0; i < sizeof(src); i++) {
         src[i] = (unsigned char)(i + 1U);
@@ -200,7 +180,7 @@ static void abort_accounts_exactly(pio_dma_size_t size, uint32_t n, uint32_t k)
     static _Alignas(4) unsigned char src[128];
     static _Alignas(4) unsigned char dst[128];
     for (uint32_t i = 0; i < nbytes; i++) {
-        src[i] = (unsigned char)(i * 5U + 1U);
+        src[i] = (unsigned char)((i * 5U) + 1U);
         dst[i] = 0x5AU; /* sentinel */
     }
 

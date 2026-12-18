@@ -1,45 +1,16 @@
 /* SPDX-License-Identifier: MIT */
-/**
- * @file
- * pio_dma.h: RP2040/RP2350-style DMA controller model for pio_sim.
- *
- * Models the DMA block as firmware sees it: 12 channels on RP2040, 16 on
- * RP2350 (PIO_SIM_DMA_NUM_CHANNELS), each with read/write address generation
- * (increment on/off, power-of-two ring wrap on one side), 8/16/32-bit data
- * size, byte swap, DREQ pacing (PIO TX/RX requests, fractional pacing timers,
- * or unpaced), chaining with null-trigger self-stop, IRQ_QUIET, per-channel
- * completion IRQs routed through INTR/INTE/INTF/INTS system lines (2 on
- * RP2040, 4 on RP2350), the CRC sniffer, channel abort, and high/normal
- * priority round-robin arbitration. MEM-to-MEM transfers work with TREQ_FORCE.
- * RP2350 MPU/security attributes are out of scope.
- *
- * API note: the naming mirrors the pico-sdk (channel_config_set_*,
- * dma_channel_configure, dma_irqn_set_channel_enabled, dma_sniffer_*,
- * dma_timer_set_fraction). Because there is no global hardware instance, the
- * functions that act on the controller take a pio_dma_t* first; the pure
- * config mutators use the exact SDK names so firmware code ports verbatim.
- * Simulator-only helpers (raw INTR/INTS read-back, INTF force, the callback
- * hook) are labelled "sim extension".
- *
- * Documented simplifications (deliberate):
- *  - One transfer per pio_dma_tick across the whole controller, chosen by
- *    priority-then-round-robin (real silicon pipelines separate masters).
- *  - DREQ readiness is level-sensitive, re-sampled every tick.
- *  - A transfer is atomic, so CHAN_ABORT completes immediately.
- *  - A pacing timer feeds a single channel per credit: if several channels
- *    select the same TREQ_TIMER, they alternate (round-robin) rather than each
- *    being serviced at the full timer rate as on silicon.
- *
- * Call pio_dma_tick once per system tick, after pio_sim_tick /
- * pio_sim_group_tick (pio_chip_tick does this).
+/** @file
+ * DMA transfers between host memory and PIO FIFOs. One controller can
+ * move one element per tick. PIO requests are sampled as levels. Each
+ * pacing timer holds one pending request shared by its users. Transfers
+ * are atomic, so abort takes effect immediately. Call pio_dma_tick after
+ * the PIO tick or use pio_chip_tick to run both.
  */
-
 #ifndef PIO_DMA_H
 #define PIO_DMA_H
 
 #include "pio_sim.h"
 
-/* Included directly (IWYU): this header uses bool/uint*_t itself. */
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -63,9 +34,10 @@ typedef enum {
  *  FIFO endpoints never increment; the ring applies to MEM endpoints only. */
 typedef struct {
     pio_dma_addr_kind_t kind; /**< which endpoint flavour this address is */
-    unsigned char *mem;       /**< MEM: byte cursor (advances if incr_*)    */
+    unsigned char *mem;       /**< Current host memory address.    */
     uint8_t pio_index;        /**< TXF/RXF: index into the attached blocks  */
     uint8_t sm;               /**< TXF/RXF: state-machine index within the block */
+    uint8_t byte_offset;      /**< RXF read lane, zero for other endpoints. */
 } pio_dma_addr_t;
 
 /** Memory endpoint at `p`. The buffer must outlive every transfer that uses it
@@ -75,46 +47,66 @@ pio_dma_addr_t pio_dma_addr_mem(void *p);
 pio_dma_addr_t pio_dma_addr_txf(uint8_t pio_index, uint8_t sm);
 /** RX-FIFO endpoint of state machine `sm` on attached block `pio_index`. */
 pio_dma_addr_t pio_dma_addr_rxf(uint8_t pio_index, uint8_t sm);
+/** Read a byte at RXF + offset (0..3) or halfword at offset 0 or 2.
+ * Offset 3 selects a right-shifted UART byte in bits 31..24. */
+pio_dma_addr_t pio_dma_addr_rxf_offset(uint8_t pio_index, uint8_t sm, uint8_t offset);
 
 /* ── TREQ / DREQ numbering (matches the datasheet DREQ table) ──────────────── */
 
+/** Request when the selected TX FIFO has space. */
 #define PIO_DMA_DREQ_PIO_TX(pio_index, sm) ((uint8_t)(((pio_index) * 8U) + (sm)))
+/** Request when the selected RX FIFO has data. */
 #define PIO_DMA_DREQ_PIO_RX(pio_index, sm) ((uint8_t)(((pio_index) * 8U) + 4U + (sm)))
-/* Pacing timer n in [0, PIO_SIM_DMA_NUM_TIMERS). */
+/** Request from fractional timer n. */
 #define PIO_DMA_TREQ_TIMER(n) ((uint8_t)(0x3BU + (n)))
-#define PIO_DMA_TREQ_FORCE 0x3FU /* unpaced: always ready */
+#define PIO_DMA_TREQ_FORCE 0x3FU /**< Always ready. */
 
-/* ── Channel configuration (mirrors CHx_CTRL) ──────────────────────────────────
- * Build a config with pio_dma_channel_get_default_config() then the
- * channel_config_set_* mutators below. As with the pico-sdk's
- * dma_channel_config, the fields are internal and should not be written
- * directly. (True compile-time hiding of a stack value type isn't possible in
- * C without aliasing hazards, so the fields remain declared, exactly as in the
- * SDK, but the setters are the supported interface.) */
+/** Address change after each transfer, in units of transfer size. */
+typedef enum {
+    DMA_ADDRESS_UPDATE_NONE = 0,      /**< Fixed endpoint. */
+    DMA_ADDRESS_UPDATE_INCREMENT = 1, /**< Advance by one element. */
+#if PIO_SIM_HAS_DMA_MODES
+    DMA_ADDRESS_UPDATE_INCREMENT_BY_TWO = 2, /**< Skip alternate elements. */
+    DMA_ADDRESS_UPDATE_DECREMENT = 3,        /**< Move back by one element. */
+#endif
+} dma_address_update_type_t;
+
+/** Encode a finite sequence (32-bit count on RP2040, 28-bit on RP2350). */
+uint32_t dma_encode_transfer_count(uint32_t count);
+#if PIO_SIM_HAS_DMA_MODES
+/** Reload count and continue at the current addresses after each sequence. */
+uint32_t dma_encode_transfer_count_with_self_trigger(uint32_t count);
+/** Run until aborted, without completion interrupts or chaining. */
+uint32_t dma_encode_endless_transfer_count(void);
+#endif
+
 /** Per-channel CHx_CTRL image; build via pio_dma_channel_get_default_config()
  *  and the channel_config_set_* mutators, not by writing fields directly. */
 typedef struct {
-    bool high_priority;       /**< private, use channel_config_set_high_priority */
-    pio_dma_size_t data_size; /**< private, use channel_config_set_transfer_data_size */
-    bool incr_read;           /**< private, use channel_config_set_read_increment  */
-    bool incr_write;          /**< private, use channel_config_set_write_increment */
-    uint8_t ring_size;        /**< private, use channel_config_set_ring */
-    bool ring_sel;            /**< private, 2^ring_size-byte-aligned wrap */
-    uint8_t chain_to;         /**< private, use channel_config_set_chain_to */
-    uint8_t treq_sel;         /**< private, use channel_config_set_dreq */
-    bool bswap;               /**< private, use channel_config_set_bswap */
-    bool irq_quiet;           /**< private, use channel_config_set_irq_quiet */
-    bool sniff_en;            /**< private, use channel_config_set_sniff_enable */
+    bool high_priority;                     /**< Set via channel_config_set_high_priority */
+    pio_dma_size_t data_size;               /**< Set via channel_config_set_transfer_data_size */
+    dma_address_update_type_t read_update;  /**< Source stepping mode. */
+    dma_address_update_type_t write_update; /**< Destination stepping mode. */
+    uint8_t ring_size;                      /**< Set via channel_config_set_ring */
+    bool ring_sel;                          /**< private, 2^ring_size-byte-aligned wrap */
+    uint8_t chain_to;                       /**< Set via channel_config_set_chain_to */
+    uint8_t treq_sel;                       /**< Set via channel_config_set_dreq */
+    bool bswap;                             /**< Set via channel_config_set_bswap */
+    bool irq_quiet;                         /**< Set via channel_config_set_irq_quiet */
+    bool sniff_en;                          /**< Set via channel_config_set_sniff_enable */
 } dma_channel_config;
 
-/* SDK-named config mutators (config value only, no controller object). */
+/** Set the source address stepping mode. */
+void channel_config_set_read_address_update_type(dma_channel_config *c,
+                                                 dma_address_update_type_t mode);
+/** Set the destination address stepping mode. */
+void channel_config_set_write_address_update_type(dma_channel_config *c,
+                                                  dma_address_update_type_t mode);
 /** Enable/disable read-address increment (SDK channel_config_set_read_increment). */
 void channel_config_set_read_increment(dma_channel_config *c, bool incr);
 /** Enable/disable write-address increment (SDK channel_config_set_write_increment). */
 void channel_config_set_write_increment(dma_channel_config *c, bool incr);
-/** Data-request source: a PIO_DMA_DREQ_PIO_* level, PIO_DMA_TREQ_TIMER(n), or
- *  PIO_DMA_TREQ_FORCE. An unrecognised value leaves the channel permanently
- *  un-paced (never ready) rather than erroring, so pick from the macros above. */
+/** Select a PIO FIFO, timer or PIO_DMA_TREQ_FORCE. An unknown request never fires. */
 void channel_config_set_dreq(dma_channel_config *c, uint8_t dreq);
 /** Channel to trigger on completion (SDK channel_config_set_chain_to; taken
  *  modulo PIO_SIM_DMA_NUM_CHANNELS, chain to self = no chain). */
@@ -150,6 +142,7 @@ typedef struct {
     pio_dma_addr_t read_addr;       /**< source cursor (CHx_READ_ADDR)       */
     pio_dma_addr_t write_addr;      /**< destination cursor (CHx_WRITE_ADDR) */
     uint32_t trans_count;           /**< transfers remaining in this run       */
+    uint8_t count_mode;             /**< Active TRANS_COUNT.MODE, zero on RP2040. */
     uint32_t trans_count_reload;    /**< value a (re)trigger loads             */
     bool en;                        /**< CTRL.EN: channel participates at all  */
     bool busy;                      /**< CTRL.BUSY: a run is in progress       */
@@ -163,12 +156,31 @@ typedef struct {
  *  which applies the invert/reverse output options. */
 typedef enum {
     PIO_DMA_SNIFF_CRC32 = 0x0,  /**< poly 0x04C11DB7, MSB-first             */
-    PIO_DMA_SNIFF_CRC32R = 0x1, /**< bit-reversed data (reflected update)   */
+    PIO_DMA_SNIFF_CRC32R = 0x1, /**< reverse each input byte   */
     PIO_DMA_SNIFF_CRC16 = 0x2,  /**< CRC-16-CCITT, poly 0x1021, MSB-first   */
-    PIO_DMA_SNIFF_CRC16R = 0x3, /**< bit-reversed data (reflected update)   */
-    PIO_DMA_SNIFF_EVEN = 0xE,   /**< per-bit-lane XOR (even parity)         */
+    PIO_DMA_SNIFF_CRC16R = 0x3, /**< reverse each input byte   */
+    PIO_DMA_SNIFF_EVEN = 0xE,   /**< 1 if the number of set bits is odd         */
     PIO_DMA_SNIFF_SUM = 0xF,    /**< simple 32-bit summation                */
 } pio_dma_sniff_calc_t;
+
+/** Fractional pacing timer. The rate is clk_sys × num / den. */
+typedef struct {
+    uint16_t num;   /**< Numerator. */
+    uint16_t den;   /**< Denominator. Zero disables the timer. */
+    uint32_t accum; /**< Current phase. */
+    bool credit;    /**< One request pending. */
+} pio_dma_timer_t;
+
+/** CRC or checksum accumulator and input/output transforms. */
+typedef struct {
+    bool en;       /**< Sniffer enabled. */
+    uint8_t chan;  /**< Selected DMA channel. */
+    uint8_t calc;  /**< Algorithm from pio_dma_sniff_calc_t. */
+    bool bswap;    /**< Swap input bytes after any channel swap. */
+    bool out_rev;  /**< Reverse the result on read. */
+    bool out_inv;  /**< Invert the result on read. */
+    uint32_t data; /**< Raw SNIFF_DATA. */
+} pio_dma_sniffer_t;
 
 /** The DMA controller: channels, attached PIO blocks, pacing timers, the CRC
  *  sniffer and the INTR/INTE/INTF interrupt image. */
@@ -180,25 +192,13 @@ typedef struct pio_dma {
     pio_sim_t *pio[PIO_SIM_NUM_PIO];
     uint8_t pio_count; /**< number of attached PIO blocks */
 
-    /** Fractional pacing timers: fire at clk_sys × numerator / denominator. */
-    struct {
-        uint16_t num, den; /**< fraction numerator / denominator (den 0 = off) */
-        uint32_t accum;    /**< phase accumulator, advanced by num each tick   */
-        bool credit;       /**< level-latched: at most one pending request */
-    } timer[PIO_SIM_DMA_NUM_TIMERS];
-
-    /** CRC/checksum sniffer state (SNIFF_CTRL / SNIFF_DATA). */
-    struct {
-        bool en;               /**< sniffer enabled (SNIFF_CTRL.EN)            */
-        uint8_t chan;          /**< channel being sniffed (SNIFF_CTRL.DMACH)   */
-        uint8_t calc;          /**< pio_dma_sniff_calc_t */
-        bool out_rev, out_inv; /**< output reverse / invert (SNIFF_CTRL)       */
-        uint32_t data;         /**< SNIFF_DATA register */
-    } sniff;
+    pio_dma_timer_t timer[PIO_SIM_DMA_NUM_TIMERS]; /**< Pacing timers. */
+    pio_dma_sniffer_t sniff;                       /**< Shared CRC and checksum unit. */
 
     uint32_t intr;                       /**< raw completion flags (W1C)   */
     uint32_t inte[PIO_SIM_DMA_NUM_IRQS]; /**< per-line enable              */
     uint32_t intf[PIO_SIM_DMA_NUM_IRQS]; /**< per-line force               */
+    uint8_t high_next;                   /**< Next high-priority slot within this round. */
     uint8_t rr_next;                     /**< round-robin arbitration seat */
 } pio_dma_t;
 
@@ -212,22 +212,27 @@ void pio_dma_init(pio_dma_t *d, pio_sim_t *const *pios, uint8_t pio_count);
 dma_channel_config pio_dma_channel_get_default_config(uint8_t ch);
 
 /** Program a channel and optionally trigger it (SDK dma_channel_configure,
- * with the controller passed explicitly). Enables the channel. */
+ * with the controller passed explicitly). Enables the channel. Use the
+ * dma_encode_* helpers for the count. A narrow FIFO write repeats the byte
+ * or halfword across all 32 bits. Memory remains caller-owned. Provide valid
+ * storage for every address reached, including reverse and repeating runs. */
 void pio_dma_channel_configure(pio_dma_t *d, uint8_t ch, const dma_channel_config *c,
                                pio_dma_addr_t write_addr, pio_dma_addr_t read_addr,
                                uint32_t trans_count, bool trigger);
+/** Validate indices, endpoint roles, pacing and transfer mode before changing
+ * an idle channel. The caller remains responsible for host buffer bounds. */
+bool pio_dma_channel_try_configure(pio_dma_t *d, uint8_t ch, const dma_channel_config *c,
+                                   pio_dma_addr_t write_addr, pio_dma_addr_t read_addr,
+                                   uint32_t trans_count, bool trigger);
 
 /** CTRL.EN: a disabled channel keeps its state but never transfers. */
 void pio_dma_channel_set_enabled(pio_dma_t *d, uint8_t ch, bool en);
 
-/** Trigger the channels in `mask`: each loads its reload count and goes busy.
- * A reload count of 0 is a NULL trigger (does not start; in IRQ_QUIET raises
- * the completion IRQ, the control-block chain termination idiom). Addresses
- * are NOT reset. */
+/** Trigger enabled, idle channels in the mask without rewinding addresses.
+ * A null trigger on a quiet channel signals the end of a chain. */
 void pio_dma_start_channel_mask(pio_dma_t *d, uint32_t mask);
 
-/** CHAN_ABORT: stop the channels in `mask` dead. Immediate (transfers are
- * per-tick atomic); no completion IRQ is raised. */
+/** Stop the selected channels immediately without raising completion IRQs. */
 void pio_dma_channel_abort_mask(pio_dma_t *d, uint32_t mask);
 
 /** Abort a single channel `ch` (SDK dma_channel_abort). */
@@ -242,18 +247,14 @@ uint32_t pio_dma_channel_get_trans_count(const pio_dma_t *d, uint8_t ch);
  * INTR bit is raised (respecting IRQ_QUIET). */
 void pio_dma_channel_set_callback(pio_dma_t *d, uint8_t ch, pio_dma_callback_t fn, void *ctx);
 
-/** One bus cycle: advance the pacing timers, pick the one ready channel
- * (high-priority round-robin first, then normal) and move one element.
- * Returns true if an element moved. Call once per system tick, after the
- * PIO tick. */
+/** Move at most one element. A round serves all ready high-priority channels
+ * and one normal channel. Returns true if any transfer occurred. */
 bool pio_dma_tick(pio_dma_t *d);
 
 /* ── Pacing timers ─────────────────────────────────────────────────────────── */
 
-/** Timer `timer` requests transfers at clk_sys × numerator / denominator
- * (denominator 0 disables). SDK dma_timer_set_fraction. `timer` is taken
- * modulo PIO_SIM_DMA_NUM_TIMERS, so an index at or above that count wraps
- * rather than being rejected. */
+/** Set a transfer rate of clk_sys times numerator / denominator. Zero denominator disables pacing.
+ */
 void pio_dma_timer_set_fraction(pio_dma_t *d, uint8_t timer, uint16_t numerator,
                                 uint16_t denominator);
 
@@ -262,8 +263,10 @@ void pio_dma_timer_set_fraction(pio_dma_t *d, uint8_t timer, uint16_t numerator,
 /** Enable the sniffer on channel `ch` with CRC/checksum `mode`. */
 void pio_dma_sniffer_enable(pio_dma_t *d, uint8_t ch, pio_dma_sniff_calc_t mode,
                             bool force_channel_enable);
-/** Turn the sniffer off (SNIFF_CTRL EN=0); the accumulator is left untouched. */
+/** Clear sniffer controls and preserve the accumulator. */
 void pio_dma_sniffer_disable(pio_dma_t *d);
+/** Reverse element bytes after the channel swap, for the sniffer only. */
+void pio_dma_sniffer_set_byte_swap_enabled(pio_dma_t *d, bool swap);
 /** Bit-invert the value returned by the accumulator getter (SNIFF_CTRL OUT_INV). */
 void pio_dma_sniffer_set_output_invert_enabled(pio_dma_t *d, bool invert);
 /** Bit-reverse the value returned by the accumulator getter (SNIFF_CTRL OUT_REV). */

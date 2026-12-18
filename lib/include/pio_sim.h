@@ -1,57 +1,34 @@
 /* SPDX-License-Identifier: MIT */
-/**
- * @file
- * pio_sim, a pure-C functional simulator for the RP2040/RP2350 PIO block.
- *
- * Implements the complete PIO instruction set (JMP, WAIT, IN, OUT, PUSH,
- * PULL, MOV, IRQ, SET) with side-set, delay, the OSR/ISR shift registers
- * (autopush / autopull), joinable 4-deep FIFOs, scratch registers X/Y, per-SM
- * clock dividers, and a shared 32-pin pad model, so multiple state machines and
- * an external device model can interact on the same wires.
- *
- * This is host-side test infrastructure: pure C with no Pico SDK, RTOS, or
- * platform headers, so it builds anywhere a host C toolchain does.
- *
- * Cycle model: pio_sim_tick() advances the PIO by one *system* clock. Each
- * enabled state machine maintains a fractional clock-divider accumulator and
- * runs one SM cycle when it elapses. An SM cycle either consumes a pending
- * delay, retries a stalled instruction, or fetches and executes one
- * instruction (committing side-set, then arming any post-instruction delay).
- *
- * API contract:
- *  - `sm` selects a state machine (0..3). Out-of-range values are masked into
- *    range (sm & 3), like the `irq & 7` and `line & 1` masks, and not reported.
- *  - The library is not thread-safe: drive a pio_sim_t (and anything sharing
- *    its pads) from one thread.
- *  - Lifetimes: a pio_sim_group_t must outlive its member blocks' use. Group
- *    init repoints each block's `pads` into the group (a later pio_sim_init on
- *    a member resets that member to its own pads). DMA endpoint memory
- *    (pio_dma.h) must outlive the transfers that reference it.
- *  - The structs are transparent for test convenience; prefer the accessors,
- *    and never write pin/pad fields directly (see the pio_sm_t note).
+/** @file
+ * One PIO block and its state machines. Each pio_sim_tick advances one
+ * system clock. Use accessors to observe or change state. Keep shared
+ * pad groups alive for as long as their blocks use them.
+ * Legacy accessors wrap hardware indices by default. A strict build
+ * aborts on invalid indices. Checked setup functions return errors.
  */
-
 #ifndef PIO_SIM_H
 #define PIO_SIM_H
 
+#include "pio_encode.h"
 #include "pio_sim_config.h"
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
-#define PIO_SIM_NUM_SM 4U
-#define PIO_SIM_INSN_COUNT 32U
-#define PIO_SIM_FIFO_DEPTH 4U /* per-SM depth; doubles to 8 when joined */
-#define PIO_SIM_FIFO_MAX 8U
+#define PIO_SIM_NUM_SM 4U      /**< State machines per block. */
+#define PIO_SIM_INSN_COUNT 32U /**< Shared instruction slots per block. */
+#define PIO_SIM_FIFO_DEPTH 4U  /**< Words in an unjoined FIFO. */
+#define PIO_SIM_FIFO_MAX 8U    /**< Words in a joined FIFO. */
 /* A state machine sees a 32-pin window into the GPIOs; on RP2350 that window can
  * be offset (GPIOBASE) so the device may expose up to 48 physical GPIOs. */
-#define PIO_SIM_PIN_WINDOW 32U
+#define PIO_SIM_PIN_WINDOW 32U /**< GPIO positions visible to one block. */
 #if PIO_SIM_HAS_GPIO_BASE
-#define PIO_SIM_NUM_PINS 48U
+#define PIO_SIM_NUM_PINS 48U /**< Physical GPIO slots modelled by the simulator. */
 #else
-#define PIO_SIM_NUM_PINS 32U
+#define PIO_SIM_NUM_PINS 32U /**< Physical GPIO slots modelled by the simulator. */
 #endif
-#define PIO_SIM_NUM_IRQ 8U
+#define PIO_SIM_NUM_IRQ 8U /**< Internal IRQ flags per block. */
 
 /* ── FIFO ──────────────────────────────────────────────────────────────────── */
 
@@ -72,16 +49,61 @@ typedef enum {
     PIO_SHIFT_RIGHT = 1, /**< LSB first */
 } pio_shift_dir_t;
 
-/* ── State machine ─────────────────────────────────────────────────────────── */
-
-/** One PIO state machine: its execution state, shift/pin config, and FIFOs. */
+/** Inert SM configuration value (SDK pio_sm_config): built with sm_config_set_*
+ * and applied by pio_sim_sm_init / _set_config. */
 typedef struct {
-    bool enabled; /**< true while the SM is running (pio_sim_sm_set_enabled) */
+    uint8_t out_base;           /**< OUT pin span: first pin */
+    uint8_t out_count;          /**< OUT pin span: pin count */
+    uint8_t set_base;           /**< SET pin span: first pin */
+    uint8_t set_count;          /**< SET pin span: pin count */
+    uint8_t in_base;            /**< IN pin base */
+    uint8_t in_count;           /**< IN pin count (32 = unmasked) */
+    uint8_t sideset_base;       /**< first side-set pin */
+    uint8_t sideset_total_bits; /**< data bits + opt-enable bit (SDK convention) */
+    bool sideset_opt;           /**< side-set field includes the opt-enable bit */
+    bool sideset_pindirs;       /**< side-set writes pindirs rather than pin levels */
+    uint8_t jmp_pin;            /**< pin tested by JMP PIN */
+    pio_shift_dir_t out_dir;    /**< OSR shift direction */
+    pio_shift_dir_t in_dir;     /**< ISR shift direction */
+    bool autopull;              /**< automatic OSR refill */
+    bool autopush;              /**< automatic ISR flush */
+    uint8_t pull_thresh;        /**< autopull threshold (1..32) */
+    uint8_t push_thresh;        /**< autopush threshold (1..32) */
+    uint16_t clkdiv_int;        /**< clock-divider integer part (0 = 65536) */
+    uint8_t clkdiv_frac;        /**< clock-divider fractional part */
+    uint8_t wrap_bottom;        /**< inclusive wrap range: bottom (wrap target) */
+    uint8_t wrap_top;           /**< inclusive wrap range: top (wrap) */
+    uint8_t fifo_join;          /**< pio_fifo_join_t */
+    uint8_t status_sel;         /**< pio_status_sel_t */
+    uint8_t status_n;           /**< MOV STATUS compare level or IRQ index */
+    bool out_sticky;            /**< EXECCTRL sticky output (re-assert last pins each cycle) */
+    bool out_inline_en;         /**< EXECCTRL inline OUT-enable */
+    uint8_t out_en_sel;         /**< OUT-data bit index for the inline enable */
+} pio_sm_config;
 
-    /** Program counter / wrap */
-    uint8_t pc;          /**< current program counter (instruction memory index) */
-    uint8_t wrap_bottom; /**< pc wraps to here … */
-    uint8_t wrap_top;    /**< … after executing this address */
+/** Reason the current instruction could not finish. */
+typedef enum {
+    PIO_STALL_NONE,   /**< Not stalled. */
+    PIO_STALL_TX,     /**< Blocking PULL or an OUT waiting for TX data. */
+    PIO_STALL_RX,     /**< Blocking PUSH or IN waiting for RX space. */
+    PIO_STALL_REFILL, /**< OUT waiting one cycle after an automatic pull. */
+    PIO_STALL_PIN,    /**< WAIT on a pin. */
+    PIO_STALL_IRQ,    /**< WAIT IRQ or IRQ WAIT. */
+} pio_stall_t;
+
+/** Action on the latest system tick. */
+typedef enum {
+    PIO_STEP_IDLE,   /**< Disabled or waiting for a clock enable. */
+    PIO_STEP_DELAY,  /**< Consumed one delay cycle. */
+    PIO_STEP_STALL,  /**< Instruction pending. */
+    PIO_STEP_COMMIT, /**< Instruction completed. */
+} pio_step_t;
+
+/** Execution state of one state machine. Treat fields as read-only. */
+typedef struct {
+    pio_sm_config config; /**< Configuration applied by the host. */
+    bool enabled;         /**< Fetch instructions on clock enables. */
+    uint8_t pc;           /**< Program counter. */
 
     /** Scratch + shift registers */
     uint32_t x;        /**< scratch register X                                */
@@ -91,146 +113,67 @@ typedef struct {
     uint8_t osr_count; /**< bits consumed from the OSR: 0 = full (fresh word), 32 = exhausted */
     uint8_t isr_count; /**< bits accumulated in the ISR: 0 = empty, 32 = full                 */
 
-    /** Shift configuration */
-    pio_shift_dir_t out_dir; /**< OSR shift direction (OUT / autopull)         */
-    pio_shift_dir_t in_dir;  /**< ISR shift direction (IN / autopush)          */
-    bool autopull;           /**< refill the OSR automatically at the threshold */
-    bool autopush;           /**< flush the ISR automatically at the threshold  */
-    uint8_t pull_thresh;     /**< 1..32 */
-    uint8_t push_thresh;     /**< 1..32 */
+    uint64_t out_pin_val;      /**< Pending output values. */
+    uint64_t out_pin_oe;       /**< Pending directions. */
+    uint64_t wrote_this_cycle; /**< Output write mask. */
+    uint64_t dir_driven;       /**< Direction write mask. */
+    uint64_t sticky_mask;      /**< Last sticky write, released on restart. */
+    uint64_t sticky_value;     /**< Data for that write, before side-set. */
+    bool sticky_dirs;          /**< Sticky write targets directions. */
 
-    /** Pin mapping */
-    uint8_t out_base;  /**< first pin written by OUT PINS / MOV PINS          */
-    uint8_t out_count; /**< number of OUT-mapped pins                         */
-    uint8_t set_base;  /**< first pin written by SET PINS                     */
-    uint8_t set_count; /**< number of SET-mapped pins                         */
-    uint8_t in_base;   /**< first pin sampled by IN PINS / WAIT PIN           */
-    /** Number of IN-mapped pins (RP2350 PINCTRL IN_COUNT): pins at or above this
-     * index read as 0 for IN PINS / MOV x,PINS / WAIT PIN. 32 (the default) means
-     * no masking, matching RP2040 which has no IN pin count. */
-    uint8_t in_count;
-    uint8_t sideset_base; /**< first pin written by side-set                    */
-    uint8_t jmp_pin;      /**< pin tested by JMP PIN (and RP2350 WAIT jmppin)    */
-
-    /** Side-set: total_bits includes the enable bit when opt is set */
-    uint8_t sideset_total_bits; /**< side-set field width (data bits + opt-enable bit) */
-    bool sideset_opt;           /**< side-set is optional (top bit is the enable) */
-    bool sideset_pindirs;       /**< side-set writes pindirs instead of levels    */
-
-    /** Per-SM output registers. out_pin_val latches the value of pins written via
-     * OUT/SET/MOV PINS or side-set; out_pin_oe marks the pins driven as outputs
-     * (the pindir register); wrote_this_cycle records which pins had their level
-     * actually written during the current SM cycle. dir_driven is the persistent
-     * set of pins whose *direction* this SM drives (any pindir write adds a pin;
-     * an inline-enable release removes it): the pad resolves each pin's direction
-     * from the highest-numbered SM that drives it, so a conflict resolves by
-     * priority, not by union, and a released pin falls through to a lower SM
-     * (see pio_pads_resolve).
-     * The pad applies same-cycle level writes with the same highest-SM-wins
-     * priority; unwritten pins hold their latched level. Mutate these only through
-     * the API / instructions, never directly, or the resolved pad state
-     * desynchronises. */
-    uint64_t out_pin_val;      /**< latched level of pins this SM drives          */
-    uint64_t out_pin_oe;       /**< pins this SM drives as outputs (pindir)       */
-    uint64_t wrote_this_cycle; /**< pins whose level was written this SM cycle     */
-    uint64_t dir_driven;       /**< persistent set of pins whose direction this SM drives.
-                                *   An ENABLED SM's claim outranks any disabled SM's (a
-                                *   parked SM must not occlude a running lower-numbered SM
-                                *   sharing its pins); among equals the higher SM wins. */
-
-    /** EXECCTRL output controls (sm_config_set_out_special). out_inline_en uses bit
-     * out_en_sel of the OUT data as an output enable; when it is 0 the OUT does not
-     * write the pins, and under out_sticky it releases them (clears out_pin_oe for
-     * the OUT span) so a lower-priority SM / external level / pull shows through. */
-    bool out_sticky;    /**< re-assert driven pins every cycle                 */
-    bool out_inline_en; /**< OUT data carries an inline output-enable bit      */
-    uint8_t out_en_sel; /**< OUT-data bit index used as the inline enable      */
-
-    /** MOV STATUS source. By default STATUS is derived from the live FIFO level
-     * (or, on RP2350, an IRQ flag) per status_sel/status_n, returning all-ones
-     * when the condition holds and all-zeros otherwise. A test may instead pin
-     * a fixed value via pio_sim_sm_set_status_value (status_override). */
-    uint8_t status_sel;    /**< pio_status_sel_t */
-    uint8_t status_n;      /**< compare level (TX/RX) or IRQ index */
     bool status_override;  /**< true: read_source returns status_value verbatim */
     uint32_t status_value; /**< fixed STATUS value when status_override is set    */
 
-    /** Clock divider (16.8 fixed point) */
-    uint16_t clkdiv_int; /**< integer part of the divider (0 encodes 65536)      */
-    uint8_t clkdiv_frac; /**< fractional part (8-bit)                            */
-    uint32_t clk_accum;  /**< fractional accumulator, 8-bit frac scaled */
+    uint32_t clk_accum; /**< fractional accumulator, 8-bit frac scaled */
 
     /** Execution bookkeeping */
-    uint8_t delay;      /**< remaining delay cycles                    */
-    bool stalled;       /**< last cycle the instruction could not run  */
-    bool exec_pending;  /**< an instruction was injected via OUT/MOV EXEC or sm_exec */
-    uint16_t exec_insn; /**< the injected instruction                  */
+    uint8_t delay;            /**< remaining delay cycles                    */
+    bool stalled;             /**< last cycle the instruction could not run  */
+    pio_step_t step;          /**< Most recent action. */
+    uint8_t last_pc;          /**< PC at the start of the last instruction. */
+    uint16_t last_insn;       /**< Most recent instruction presented. */
+    pio_stall_t stall_reason; /**< Cause of the most recent stall. */
+    bool forced;              /**< A stalled host instruction retries even if disabled. */
+    bool exec_pending;        /**< an instruction was injected via OUT/MOV EXEC or sm_exec */
+    uint16_t exec_insn;       /**< the injected instruction                  */
 
     /** Sticky FIFO-debug flags (FDEBUG): set on the corresponding event, cleared
      * by the host. See PIO_FDEBUG_* and pio_sim_sm_get_fdebug/clear_fdebug. */
     uint8_t fdebug;
 
-    pio_fifo_t tx;     /**< TX FIFO (host puts, SM pulls into the OSR)         */
-    pio_fifo_t rx;     /**< RX FIFO (SM pushes from the ISR, host gets)        */
-    uint8_t fifo_join; /**< pio_fifo_join_t: gates the SM-side RX put/get MOVs */
+    pio_fifo_t tx; /**< TX FIFO (host puts, SM pulls into the OSR)         */
+    pio_fifo_t rx; /**< RX FIFO (SM pushes from the ISR, host gets)        */
 } pio_sm_t;
 
-/* ── Pad model ─────────────────────────────────────────────────────────────────
- * The shared electrical state of the GPIOs. One bit per physical pin (up to
- * PIO_SIM_NUM_PINS, so 64-bit to cover RP2350's 48). Normally each PIO block owns
- * its own pads; a multi-PIO group can point several blocks at one shared
- * pio_pads_t so they drive and sample the same wires. */
-struct pio_sim; /* owners[] below points back at the blocks sharing these pads */
+struct pio_sim;
 /** Shared electrical state of the GPIOs: one bit per physical pin, driven and
  * sampled by the owning PIO block(s) and any external device. */
 typedef struct {
-    /** Resolved PIO drive: recomputed from the owning state machines' per-SM output
-     * registers on every pin/pindir write, once per tick, and on a FUNCSEL change
-     * (see pio_pads_resolve). pin_dirs marks pins the PIO drives as outputs;
-     * pin_levels is their value. */
     uint64_t pin_levels; /**< PIO-driven line level per GPIO   */
     uint64_t pin_dirs;   /**< 1 = driven as output by the PIO  */
 
-    /** Input synchroniser (always on, to match silicon): GPIO inputs reach the
-     * PIO logic through two flip-flops, so the level a state machine samples
-     * (IN PINS, JMP PIN, WAIT GPIO/PIN) lags the live pad by two system clocks.
-     * in_sync[1] is what the PIO sees; in_sync[0] is the intermediate stage.
-     * pio_sim_set_input_sync_bypass can disable the delay per pin. */
-    uint64_t in_sync[2];
+    uint64_t legacy_mask;   /**< Simulator-only pins accepting writes from any PIO. */
+    uint64_t legacy_levels; /**< Latest writes across PIO blocks. */
+    uint64_t legacy_dirs;   /**< Latest direction writes across PIO blocks. */
 
-    /** External drive: pins the host/device drives via pio_sim_set_pin (and clears
-     * with pio_sim_release_pin). Models an *off-chip* driver on the wire. A
-     * peripheral inside the chip drives through the function mux instead (see
-     * periph_oe/periph_level and pio_gpio.h). */
     uint64_t ext_drive;  /**< pins currently driven off-chip (host/device)   */
     uint64_t ext_levels; /**< level of the externally driven pins            */
 
-    /** ── Pad registers (PADS_BANK0, digital-relevant fields; see pio_gpio.h) ──
-     * pad_pue/pad_pde model the pull resistors (both set is modelled as a
-     * bus keeper holding the last driven level in keep_state, a sim-only
-     * convenience; silicon has no keeper). pad_od forces the pad off;
-     * pad_ie=0 makes the PIO read the pin as 0 (host pio_sim_get_pin still
-     * returns the wire). DRIVE/SLEWFAST/SCHMITT are stored in pad_cfg but do
-     * not affect the digital simulation. */
-    uint64_t pad_ie;     /**< input enable (reset: all-ones)          */
+    uint64_t pad_ie;     /**< Input enable.          */
     uint64_t pad_od;     /**< output disable                          */
     uint64_t pad_pue;    /**< pull-up enable                          */
     uint64_t pad_pde;    /**< pull-down enable                        */
-    uint64_t keep_state; /**< bus-keeper latch: last driven level     */
+    uint64_t keep_state; /**< Bus keeper, last sampled wire level.     */
 #if PIO_SIM_HAS_PAD_ISO
-    uint64_t pad_iso;    /**< RP2350 isolation: freezes output, gates input */
+    uint64_t pad_iso;    /**< RP2350 pad control isolation. */
+    uint64_t iso_ie;     /**< Input enable latched when ISO was set. */
+    uint64_t iso_pue;    /**< Latched pull-up control. */
+    uint64_t iso_pde;    /**< Latched pull-down control. */
     uint64_t iso_levels; /**< output level latched when ISO was set   */
     uint64_t iso_oe;     /**< output enable latched when ISO was set  */
 #endif
     uint8_t pad_cfg[PIO_SIM_NUM_PINS]; /**< stored-only: DRIVE[1:0]|SLEW<<2|SCHMITT<<3 */
 
-    /** ── IO_BANK0 function mux (see pio_gpio.h) ──
-     * funcsel routes each pad's output/OE: a PIO block only drives pins whose
-     * FUNCSEL selects it (owner slot i = FUNC_PIOi); other functions drive via
-     * periph_oe/periph_level. Inputs are always visible to the PIO regardless
-     * of funcsel, matching silicon. The default 0xFF (LEGACY_ANY_PIO) is a
-     * simulator-only value letting every owner drive, preserving the pre-mux
-     * behaviour. The *over masks implement OUTOVER/OEOVER/INOVER. */
     uint8_t funcsel[PIO_SIM_NUM_PINS];       /**< per-pad FUNCSEL (0xFF = legacy any-PIO) */
     uint64_t pio_func_mask[PIO_SIM_NUM_PIO]; /**< pins routed to owner slot i (cache) */
     uint64_t periph_sel_mask;                /**< pins routed to a non-PIO function   */
@@ -246,9 +189,6 @@ typedef struct {
     uint64_t inover_low;                     /**< INOVER force-LOW per-pin mask */
     uint64_t inover_high;                    /**< INOVER force-HIGH per-pin mask */
 
-    /** Per-pin INPUT_SYNC_BYPASS: bits set here skip the two-cycle synchroniser. */
-    uint64_t sync_bypass;
-
     /** PIO blocks whose state machines drive this pad set (this block alone, or all
      * blocks of a shared group). Resolution scans their per-SM output registers. */
     struct pio_sim *owners[PIO_SIM_NUM_PIO];
@@ -257,15 +197,32 @@ typedef struct {
 
 /* ── PIO block ─────────────────────────────────────────────────────────────── */
 
+struct pio_sim_snapshot;
+struct pio_stimulus;
+
 /** One PIO block: shared instruction memory, four state machines, IRQ flags,
  * the pad model, and the external-device / trace hooks. */
 typedef struct pio_sim {
     uint16_t insn[PIO_SIM_INSN_COUNT];  /**< shared 32-word instruction memory */
     bool insn_used[PIO_SIM_INSN_COUNT]; /**< per-word: written by pio_sim_load  */
 
+    uint8_t program_length[PIO_SIM_INSN_COUNT]; /**< Allocated length at each program start. */
+    uint8_t claimed_sm; /**< Host resource claims, independent of SM enables. */
+
     pio_sm_t sm[PIO_SIM_NUM_SM]; /**< the four state machines                    */
 
     uint8_t irq; /**< 8 IRQ flags packed into the low byte */
+
+    uint8_t irq_set;       /**< Flag sets queued for this tick. */
+    uint8_t irq_clear;     /**< Flag clears queued for this tick. */
+    bool ticking;          /**< Hold shared writes until all machines have run. */
+    uint64_t pin_levels;   /**< Block output latch before the GPIO function mux. */
+    uint64_t pin_dirs;     /**< Block direction latch before the GPIO function mux. */
+    uint64_t level_writes; /**< Pins with a level to carry into a new group. */
+    uint64_t dir_writes;   /**< Pins with a direction to carry into a new group. */
+    uint64_t in_sync[2];   /**< Two input synchroniser stages. */
+    uint64_t sync_bypass;  /**< Per-pin bypass bits for this PIO. */
+    uint64_t inputs;       /**< Registered pin values used by instructions. */
 
     /** System interrupt lines IRQ0/IRQ1: per-line enable (INTE) and force (INTF)
      * masks over the INTR source bits (see PIO_INTR_*). The line asserts when
@@ -301,6 +258,11 @@ typedef struct pio_sim {
                     void *ctx); /**< per-committed-instruction trace callback (or NULL) */
     void *trace_ctx;            /**< opaque context passed to on_insn                   */
 
+    void (*on_cycle)(const struct pio_sim_snapshot *, void *); /**< Per-clock observer. */
+    void *cycle_ctx;                                           /**< Observer context. */
+    const struct pio_stimulus *events;                         /**< Next external pin transition. */
+    size_t event_count; /**< Number of scheduled transitions left. */
+
     uint64_t cycle; /**< system clocks elapsed */
 
     /** Diagnostic: counts instruction fetches from addresses never written by
@@ -324,18 +286,14 @@ typedef struct pio_sim {
 /** Reset the whole block: clears instruction memory, all SMs, pins, and IRQs. */
 void pio_sim_init(pio_sim_t *pio);
 
-/** Load `count` instruction words at `offset` into shared instruction memory.
- * Words that would land past the 32-word memory (offset + i >= 32) are silently
- * dropped, consistent with this header's other out-of-range masking. */
+/** Copy raw words, discarding any past the end of instruction memory.
+ * A partial overwrite invalidates the previous allocation. The remaining
+ * words stay occupied until cleared. */
 void pio_sim_load(pio_sim_t *pio, uint8_t offset, const uint16_t *insns, uint8_t count);
 
-/** Reset a single state machine's execution state: PC to wrap_bottom, X/Y/OSR/ISR
- * and their counts, delay/stall/pending-exec, the clock accumulator, and both
- * FIFOs (the join capacity is preserved). The sticky FDEBUG flags are preserved
- * (cleared only via pio_sim_sm_clear_fdebug), matching pio_sim_sm_init. Note this
- * is broader than the SDK's pio_sm_restart, which leaves the PC and scratch
- * registers untouched; reposition the PC afterwards with pio_sim_sm_set_pc if you
- * need a specific start address. */
+/** Hardware SM_RESTART. Clears ISR, shift counts, stalls, delay, pending
+ * instructions and sticky writes. Preserves PC, X/Y, OSR, FIFOs, debug flags
+ * and divider phase. */
 void pio_sim_sm_restart(pio_sim_t *pio, uint8_t sm);
 
 /** Enable or disable a state machine. */
@@ -344,9 +302,7 @@ void pio_sim_sm_set_enabled(pio_sim_t *pio, uint8_t sm, bool enabled);
 /** Whether state machine `sm` is currently enabled. */
 bool pio_sim_sm_is_enabled(const pio_sim_t *pio, uint8_t sm);
 
-/** Whether state machine `sm` is currently stalled: its last cycle's instruction
- * could not make progress: a WAIT not yet satisfied, a blocking PULL/PUSH on an
- * empty/full FIFO, or a stalled instruction injected via pio_sim_sm_exec / OUT-EXEC. */
+/** True when the last attempted instruction could not complete. */
 bool pio_sim_sm_is_stalled(const pio_sim_t *pio, uint8_t sm);
 
 /** Set the enabled/disabled state of the state machines in `sm_mask` (SDK
@@ -358,169 +314,87 @@ void pio_sim_set_sm_mask_enabled(pio_sim_t *pio, uint8_t sm_mask, bool enabled);
  * phase (SDK pio_enable_sm_mask_in_sync) so equal-divider SMs run in lockstep. */
 void pio_sim_enable_sm_mask_in_sync(pio_sim_t *pio, uint8_t sm_mask);
 
-/* ── Configuration ────────────────────────────────────────────────────────────
- * The SDK config-struct pattern: build a pio_sm_config with
- * pio_get_default_sm_config() and the sm_config_set_* mutators, then apply it
- * with pio_sim_sm_init() (resets + sets PC) or pio_sim_sm_set_config() (no
- * reset). The mutator names/signatures match the pico-sdk (they act on the
- * config value only). The pio_sm_config type is declared after the
- * pio_status_sel_t / pio_fifo_join_t enums it references, below. */
-
-/**
- * Reset the fractional clock-divider accumulator of every SM whose bit is set
- * in `sm_mask`, re-aligning their divided clocks in phase (mirrors the SDK's
- * pio_clkdiv_restart_sm_mask). SMs enabled on the same tick with equal dividers
- * run in lockstep; use this to re-align SMs that were started at different
- * ticks (e.g. the etm_4bit_lo/hi pair or the cross-SM JTAG programs).
- */
+/** Reset the selected clock dividers to a common phase. */
 void pio_sim_clkdiv_restart_sm_mask(pio_sim_t *pio, uint8_t sm_mask);
 /** Per-SM clock-divider restart (SDK pio_sm_clkdiv_restart). */
 void pio_sim_sm_clkdiv_restart(pio_sim_t *pio, uint8_t sm);
-/** Set the program counter directly. Does not restart the SM or clear a
- * latched stall/pending exec; use pio_sim_sm_restart for a full reset. */
+/** Set the PC without cancelling delays, stalls or pending instructions. */
 void pio_sim_sm_set_pc(pio_sim_t *pio, uint8_t sm, uint8_t pc);
 
-/** Current program counter of state machine `sm`. Mirrors the SDK's
- * pio_sm_get_pc; useful to observe where an SM has parked (e.g. on a stalled
- * WAIT) without reaching into the struct. */
+/** Read the current program counter. */
 uint8_t pio_sim_sm_get_pc(const pio_sim_t *pio, uint8_t sm);
 
-/** Scratch / shift register accessors: the state after the last tick. The
- * struct fields are public too; these mirror the get_pc/get_instr style so
- * callers need not depend on the struct layout. */
+/** Read scratch register X. */
 uint32_t pio_sim_sm_get_x(const pio_sim_t *pio, uint8_t sm);
-/** As pio_sim_sm_get_x, but scratch register Y. */
+/** Read scratch register Y. */
 uint32_t pio_sim_sm_get_y(const pio_sim_t *pio, uint8_t sm);
-/** As pio_sim_sm_get_x, but the input shift register (ISR). */
+/** Read the input shift register. */
 uint32_t pio_sim_sm_get_isr(const pio_sim_t *pio, uint8_t sm);
-/** As pio_sim_sm_get_x, but the output shift register (OSR). */
+/** Read the output shift register. */
 uint32_t pio_sim_sm_get_osr(const pio_sim_t *pio, uint8_t sm);
-/** Shift counts: bits accumulated in the ISR / consumed from the OSR (see the
- * isr_count/osr_count fields for the exact convention). */
+/** Bits accumulated in ISR. */
 uint8_t pio_sim_sm_get_isr_count(const pio_sim_t *pio, uint8_t sm);
-/** As pio_sim_sm_get_isr_count, but bits consumed from the OSR. */
+/** Bits consumed from OSR. An empty OSR has a count of 32. */
 uint8_t pio_sim_sm_get_osr_count(const pio_sim_t *pio, uint8_t sm);
 
-/** Instruction word state machine `sm` would execute next: a stalled instruction
- * injected via OUT/MOV EXEC or pio_sim_sm_exec that is pending retry, else the
- * word at its PC. (A non-stalling injected instruction is consumed immediately
- * and does not linger here.) Mirrors reading the SDK's SMx_INSTR register. */
+/** Return the pending injected instruction, or the word at the current PC. */
 uint16_t pio_sim_sm_get_instruction(const pio_sim_t *pio, uint8_t sm);
 
-/** MOV STATUS source selector (mirrors EXECCTRL_STATUS_SEL). */
+/** MOV STATUS returns all ones when the selected condition holds, zero otherwise. */
 typedef enum {
-    PIO_STATUS_TX_LEVEL = 0, /* all-ones while TX FIFO level < N            */
-    PIO_STATUS_RX_LEVEL = 1, /* all-ones while RX FIFO level < N            */
-    /* RP2350: all-ones while IRQ flag N is set. On RP2040 (no IRQ status
-     * source) this selector falls through to PIO_STATUS_TX_LEVEL behaviour. */
-    PIO_STATUS_IRQ_SET = 2,
+    PIO_STATUS_TX_LEVEL = 0, /**< TX level below N. */
+    PIO_STATUS_RX_LEVEL = 1, /**< RX level below N. */
+    PIO_STATUS_IRQ_SET = 2,  /**< Local IRQ N set (RP2350). */
 #if PIO_SIM_HAS_IRQ_STATUS && PIO_SIM_HAS_IRQ_PREVNEXT
-    /* RP2350 selects the IRQ flag's PIO block via EXECCTRL STATUS_N: 0x08 (bit 3)
-     * = previous PIO, 0x10 (bit 4) = next (0x00 = this PIO; 0x18 is undefined).
-     * These are one-hot bits, not a contiguous [4:3] ordinal. Modelled as distinct
-     * pio_status_sel_t selectors here. The block links come from
-     * pio_sim_set_irq_neighbors / group init; an unlinked neighbour reads clear. */
-    PIO_STATUS_IRQ_SET_PREV = 3, /* all-ones while IRQ flag N of the prev PIO is set */
-    PIO_STATUS_IRQ_SET_NEXT = 4, /* all-ones while IRQ flag N of the next PIO is set */
+    PIO_STATUS_IRQ_SET_PREV = 3, /**< Previous PIO's IRQ N set. */
+    PIO_STATUS_IRQ_SET_NEXT = 4, /**< Next PIO's IRQ N set. */
 #endif
 } pio_status_sel_t;
 
-/** Pin MOV STATUS to a fixed value (sim extension, no SDK analogue: a test
- * override bypassing the FIFO/IRQ derivation). Runtime, not part of the
- * config struct. Clear the override with pio_sim_sm_clear_status_value. */
+/** Override MOV STATUS until cleared or reinitialised. */
 void pio_sim_sm_set_status_value(pio_sim_t *pio, uint8_t sm, uint32_t value);
 
-/** Remove the MOV STATUS override set by pio_sim_sm_set_status_value, restoring
- * the normal FIFO/IRQ-derived status (sim extension). */
+/** Restore the configured MOV STATUS source. */
 void pio_sim_sm_clear_status_value(pio_sim_t *pio, uint8_t sm);
 
-/** Read back the MOV STATUS override (sim extension). Returns true if an
- * override is active, writing its value to *value when non-NULL; returns false
- * when the normal FIFO/IRQ-derived status is in effect. */
+/** Return true for an active override, copying it to value if supplied. */
 bool pio_sim_sm_get_status_value(const pio_sim_t *pio, uint8_t sm, uint32_t *value);
 
-/** FIFO join: 0 = none (4+4), 1 = join TX (8 TX, 0 RX), 2 = join RX (8 RX, 0 TX).
- * RP2350 adds the random-access RX modes (4-entry register file addressed by
- * the MOV-RX-FIFO instructions): PUT (SM writes, system reads), GET (system
- * writes, SM reads), and PUTGET (both FJOIN_RX_PUT and FJOIN_RX_GET: the SM has
- * random-access put *and* get, so a scratchpad). The direction restrictions are
- * enforced: an SM put is a no-op outside PUT/PUTGET, an SM get outside
- * GET/PUTGET. */
+/** FIFO layout. RP2350 indexed modes retain four TX words and replace the RX queue. */
 typedef enum {
-    PIO_FIFO_JOIN_NONE = 0,
-    PIO_FIFO_JOIN_TX = 1,
-    PIO_FIFO_JOIN_RX = 2,
-    PIO_FIFO_JOIN_RX_PUT = 3,    /* RP2350: SM writes RX via `mov rxfifo[], isr`  */
-    PIO_FIFO_JOIN_RX_GET = 4,    /* RP2350: SM reads RX via `mov osr, rxfifo[]`   */
-    PIO_FIFO_JOIN_RX_PUTGET = 5, /* RP2350: both put and get (SM scratch file)    */
+    PIO_FIFO_JOIN_NONE = 0,      /**< Four words per queue. */
+    PIO_FIFO_JOIN_TX = 1,        /**< Eight TX words. RX disabled. */
+    PIO_FIFO_JOIN_RX = 2,        /**< Eight RX words. TX disabled. */
+    PIO_FIFO_JOIN_RX_PUT = 3,    /**< RP2350 SM writes indexed slots, host reads. */
+    PIO_FIFO_JOIN_RX_GET = 4,    /**< RP2350 host writes indexed slots, SM reads. */
+    PIO_FIFO_JOIN_RX_PUTGET = 5, /**< RP2350 SM reads and writes private slots. */
 } pio_fifo_join_t;
 
-/** Runtime pindir write for a span of pins (SDK pio_sm_set_consecutive_pindirs):
- * marks `count` pins from `base` as output (`is_out`) or input. Not part of the
- * config struct; call it after pio_sim_sm_init as on hardware. */
+/** Set the direction of count consecutive pins in the PIO window. */
 void pio_sim_sm_set_consecutive_pindirs(pio_sim_t *pio, uint8_t sm, uint8_t base, uint8_t count,
                                         bool is_out);
 
-/* ── SM configuration value (pio_sm_config) ────────────────────────────────────
- * Mirrors the pico-sdk pio_sm_config: an inert value you build with the
- * sm_config_set_* mutators, then apply with pio_sim_sm_init / _set_config.
- * The fields are internal; use the mutators. */
-/** Inert SM configuration value (SDK pio_sm_config): built with sm_config_set_*
- * and applied by pio_sim_sm_init / _set_config. */
-typedef struct {
-    uint8_t out_base;           /**< OUT pin span: first pin */
-    uint8_t out_count;          /**< OUT pin span: pin count */
-    uint8_t set_base;           /**< SET pin span: first pin */
-    uint8_t set_count;          /**< SET pin span: pin count */
-    uint8_t in_base;            /**< IN pin base */
-    uint8_t in_count;           /**< IN pin count (32 = unmasked) */
-    uint8_t sideset_base;       /**< first side-set pin */
-    uint8_t sideset_total_bits; /**< data bits + opt-enable bit (SDK convention) */
-    bool sideset_opt;           /**< side-set field includes the opt-enable bit */
-    bool sideset_pindirs;       /**< side-set writes pindirs rather than pin levels */
-    uint8_t jmp_pin;            /**< pin tested by JMP PIN */
-    pio_shift_dir_t out_dir;    /**< OSR shift direction */
-    pio_shift_dir_t in_dir;     /**< ISR shift direction */
-    bool autopull;              /**< automatic OSR refill */
-    bool autopush;              /**< automatic ISR flush */
-    uint8_t pull_thresh;        /**< autopull threshold (1..32) */
-    uint8_t push_thresh;        /**< autopush threshold (1..32) */
-    uint16_t clkdiv_int;        /**< clock-divider integer part (0 = 65536) */
-    uint8_t clkdiv_frac;        /**< clock-divider fractional part */
-    uint8_t wrap_bottom;        /**< inclusive wrap range: bottom (wrap target) */
-    uint8_t wrap_top;           /**< inclusive wrap range: top (wrap) */
-    uint8_t fifo_join;          /**< pio_fifo_join_t */
-    uint8_t status_sel;         /**< pio_status_sel_t */
-    uint8_t status_n;           /**< MOV STATUS compare level or IRQ index */
-    bool out_sticky;            /**< EXECCTRL sticky output (re-assert last pins each cycle) */
-    bool out_inline_en;         /**< EXECCTRL inline OUT-enable */
-    uint8_t out_en_sel;         /**< OUT-data bit index for the inline enable */
-} pio_sm_config;
-
 /** The reset-default config (SDK pio_get_default_sm_config): wrap over the
- * whole instruction memory, shift left, thresholds 32, clkdiv 1.0, no
+ * whole instruction memory, shift right, thresholds 32, clkdiv 1.0, no
  * autopush/pull, IN pin count unmasked. */
 pio_sm_config pio_get_default_sm_config(void);
 
-/* Config mutators, acting on the config value only. Names match the pico-sdk
- * exactly except the split *_pin_base / *_pin_count variants, which are sim
- * extensions (the SDK sets base+count together via *_pins). */
 /** Set the OUT pin span (SDK sm_config_set_out_pins): base pin and count. */
 void sm_config_set_out_pins(pio_sm_config *c, uint8_t out_base, uint8_t out_count);
-/** As sm_config_set_out_pins, but sets only the OUT base pin (sim extension). */
-void sm_config_set_out_pin_base(pio_sm_config *c, uint8_t out_base); /* sim extension */
-/** As sm_config_set_out_pins, but sets only the OUT pin count (sim extension). */
-void sm_config_set_out_pin_count(pio_sm_config *c, uint8_t out_count); /* sim extension */
+/** Set the first OUT pin. */
+void sm_config_set_out_pin_base(pio_sm_config *c, uint8_t out_base);
+/** Set the number of OUT pins, up to 32. */
+void sm_config_set_out_pin_count(pio_sm_config *c, uint8_t out_count);
 /** Set the SET pin span (SDK sm_config_set_set_pins): base pin and count. */
 void sm_config_set_set_pins(pio_sm_config *c, uint8_t set_base, uint8_t set_count);
-/** As sm_config_set_set_pins, but sets only the SET base pin (sim extension). */
-void sm_config_set_set_pin_base(pio_sm_config *c, uint8_t set_base); /* sim extension */
-/** As sm_config_set_set_pins, but sets only the SET pin count (sim extension). */
-void sm_config_set_set_pin_count(pio_sm_config *c, uint8_t set_count); /* sim extension */
+/** Set the first SET pin. */
+void sm_config_set_set_pin_base(pio_sm_config *c, uint8_t set_base);
+/** Set the number of SET pins. Hardware accepts zero through five. */
+void sm_config_set_set_pin_count(pio_sm_config *c, uint8_t set_count);
 /** Set the IN pin base (SDK sm_config_set_in_pins): first pin sampled by IN. */
 void sm_config_set_in_pins(pio_sm_config *c, uint8_t in_base);
-/** As sm_config_set_in_pins (sets the IN base pin); sim-extension alias. */
-void sm_config_set_in_pin_base(pio_sm_config *c, uint8_t in_base); /* sim extension */
+/** Set the first IN pin. */
+void sm_config_set_in_pin_base(pio_sm_config *c, uint8_t in_base);
 #if PIO_SIM_HAS_IN_PIN_COUNT
 /** RP2350: IN PINS / MOV x,PINS / WAIT PIN see only this many low pins; higher
  * bits read 0. `count` 1..32 (32 = unmasked default). */
@@ -553,21 +427,40 @@ void sm_config_set_fifo_join(pio_sm_config *c, pio_fifo_join_t join);
 void sm_config_set_mov_status(pio_sm_config *c, pio_status_sel_t status_sel, uint8_t status_n);
 /** Set the pin tested by JMP PIN (SDK sm_config_set_jmp_pin). */
 void sm_config_set_jmp_pin(pio_sm_config *c, uint8_t pin);
-/** EXECCTRL output specials (SDK sm_config_set_out_special): `sticky`
- * re-asserts driven pins every cycle; `has_enable_pin` uses OUT-data bit
- * `enable_bit_index` as an inline output-enable. */
+/** Sticky mode reasserts the last write each cycle. Inline enable uses one
+ * OUT bit to gate writes. A zero bit releases a sticky write and leaves
+ * the latched direction unchanged. */
 void sm_config_set_out_special(pio_sm_config *c, bool sticky, bool has_enable_pin,
                                uint8_t enable_bit_index);
 
-/** Apply `c` to `sm`, reset it, and set its PC to `initial_pc` (SDK
- * pio_sm_init). Clears the FIFOs but preserves the sticky FDEBUG flags, which
- * are cleared only via pio_sim_sm_clear_fdebug (as on hardware). */
+/** Claim a free state machine. Returns its index or -1 if all are claimed. */
+int pio_sim_claim_unused_sm(pio_sim_t *pio);
+/** Reserve one SM. Fails on invalid or already claimed indices. */
+bool pio_sim_sm_claim(pio_sim_t *pio, uint8_t sm);
+/** Reserve all SMs in a mask atomically with respect to allocation failure. */
+bool pio_sim_claim_sm_mask(pio_sim_t *pio, uint8_t mask);
+/** Release a claim without disabling or resetting the SM. */
+bool pio_sim_sm_unclaim(pio_sim_t *pio, uint8_t sm);
+/** Query a host claim. Claims are advisory. */
+bool pio_sim_sm_is_claimed(const pio_sim_t *pio, uint8_t sm);
+/** Validate the stored fields for this PIO version. NULL selects defaults. */
+bool pio_sim_sm_config_is_valid(const pio_sm_config *c);
+/** Reject invalid indices or configuration without modifying the block. */
+bool pio_sim_sm_try_init(pio_sim_t *pio, uint8_t sm, uint8_t initial_pc, const pio_sm_config *c);
+
+/** Disable the machine, apply config (NULL selects defaults), clear FIFOs
+ * and FDEBUG, restart execution and divider, and set the initial PC. */
 void pio_sim_sm_init(pio_sim_t *pio, uint8_t sm, uint8_t initial_pc, const pio_sm_config *c);
-/** Apply `c` to `sm` without resetting its execution state (SDK
- * pio_sm_set_config). Like the hardware, the FIFOs are cleared only when the
- * FIFO-join configuration actually changes; an unchanged join preserves any
- * queued words. (pio_sim_sm_init clears them unconditionally.) */
+/** Apply configuration without restarting the machine. Changing FIFO join
+ * clears both FIFOs. NULL selects defaults. */
 void pio_sim_sm_set_config(pio_sim_t *pio, uint8_t sm, const pio_sm_config *c);
+
+/** Read the current SM configuration by value. */
+pio_sm_config pio_sim_sm_get_config(const pio_sim_t *pio, uint8_t sm);
+/** Whether an instruction written by the host is stalled (EXEC_STALLED). */
+bool pio_sim_sm_is_exec_stalled(const pio_sim_t *pio, uint8_t sm);
+/** Get the cause of the current stall, or PIO_STALL_NONE. */
+pio_stall_t pio_sim_sm_get_stall_reason(const pio_sim_t *pio, uint8_t sm);
 
 /** Register the external device callback (NULL to clear). */
 void pio_sim_set_device(pio_sim_t *pio, void (*on_tick)(pio_sim_t *, void *), void *ctx);
@@ -598,27 +491,18 @@ void pio_sim_set_irq_neighbors(pio_sim_t *pio, pio_sim_t *prev, pio_sim_t *next)
  * pio_set_gpio_base. Values other than 0 or 16 are clamped to those. */
 void pio_sim_set_gpio_base(pio_sim_t *pio, uint8_t base);
 
-/** Read back the GPIOBASE window offset (0 or 16). Mirrors the SDK's
- * pio_get_gpio_base; lets a consumer reproduce the SDK's absolute-to-window pin
- * mapping (e.g. pio_sm_set_pins_with_mask64 shifts its mask down by this). */
+/** Get the GPIO window offset, either 0 or 16. */
 uint8_t pio_sim_get_gpio_base(const pio_sim_t *pio);
 #endif
 
-/** Fast-forward the two-cycle input synchroniser to the current pad levels, as
- * if the present inputs had been held stable for two clocks. Useful in tests
- * that set a static input level before running, so the held value is visible
- * without spending two settle ticks. Only inputs that change afterwards incur
- * the two-cycle delay. */
+/** Prime this block's synchroniser and input register from stable pins. */
 void pio_sim_sync_settle(pio_sim_t *pio);
 
-/** Configure a pull (pull-up/down or open-drain default) on the pins in `mask`:
- * those pins read `level` whenever no block is driving them as outputs. Pins not
- * in `mask` keep plain level behaviour. Operates on this block's pad set (and any
- * blocks sharing it). */
+/** Set pull-up or pull-down for the selected physical pins. */
 void pio_sim_set_pull_level(pio_sim_t *pio, uint64_t mask, bool level);
 
-/** Set the per-pin INPUT_SYNC_BYPASS mask: pins set here skip the two-cycle input
- * synchroniser, so a state machine samples their live level immediately. */
+/** Skip the two synchroniser stages for selected physical pins on this block.
+ * The input mapping register still adds one clock. */
 void pio_sim_set_input_sync_bypass(pio_sim_t *pio, uint64_t mask);
 
 /* ── FIFO access (host side), SDK pio_sm_* names ───────────────────────────── */
@@ -632,36 +516,24 @@ bool pio_sim_sm_is_rx_fifo_full(const pio_sim_t *pio, uint8_t sm);
 /** True if `sm`'s RX FIFO is empty (mirrors pio_sm_is_rx_fifo_empty). */
 bool pio_sim_sm_is_rx_fifo_empty(const pio_sim_t *pio, uint8_t sm);
 
-/** Put a word into the TX FIFO (SDK pio_sm_put). Sim extension: returns false
- * instead of blocking when full, and, like the hardware, sets the TXOVER
- * FDEBUG flag on a full-FIFO write (observable via pio_sim_sm_get_fdebug). */
+/** Queue one word. A full TX FIFO sets TXOVER and returns false. */
 bool pio_sim_sm_put(pio_sim_t *pio, uint8_t sm, uint32_t word);
 
-/** Get a word from the RX FIFO (SDK pio_sm_get). On success writes the word
- * through `word` and returns true. Sim extension: returns false instead of
- * blocking when empty (leaving `word` untouched), and sets the RXUNDER FDEBUG
- * flag on an empty-FIFO read, matching the hardware. */
+/** Read a word into a non-null output. An empty RX FIFO sets RXUNDER,
+ * leaves the output unchanged and returns false. */
 bool pio_sim_sm_get(pio_sim_t *pio, uint8_t sm, uint32_t *word);
 
 /** Empty both FIFOs of `sm` (mirrors pio_sm_clear_fifos); keeps the join config. */
 void pio_sim_sm_clear_fifos(pio_sim_t *pio, uint8_t sm);
 
 #if PIO_SIM_HAS_RXFIFO_MOV
-/* RP2350 direct-mapped RX register file (FJOIN_RX_PUT / RX_GET): the four RX
- * entries are addressed by index (0..3), not popped as a FIFO. In PUT mode the SM
- * writes via `mov rxfifo[], isr` and the host reads with pio_sim_sm_rxfifo_get; in
- * GET mode the host writes with pio_sim_sm_rxfifo_put and the SM reads via
- * `mov osr, rxfifo[]`. These, not pio_sim_sm_get/put, are the host access
- * path for those modes. `index` is masked to the 4-entry file (index & 3).
- *
- * These are unconditional debug accessors: they read/write the register file
- * regardless of the current join mode, intentionally bypassing the RP2350
- * RXFx_PUTGETn bus-window gating (readable only in PUT-only, writable only in
- * GET-only). The device-fidelity direction gating that programs observe is
- * enforced on the SM side (`mov rxfifo[]` / `mov osr, rxfifo[]`), not here. */
-/** Read RX register-file entry `index` (host read in FJOIN_RX_PUT mode). */
+/** Read a host-visible RP2350 RX slot in PUT mode. On error the output is unchanged. */
+bool pio_sim_sm_rxfifo_try_get(const pio_sim_t *pio, uint8_t sm, uint8_t index, uint32_t *word);
+/** Write an RP2350 RX slot in GET mode. Other modes or invalid indices return false. */
+bool pio_sim_sm_rxfifo_try_put(pio_sim_t *pio, uint8_t sm, uint8_t index, uint32_t word);
+/** Debug read of an RX slot, bypassing hardware access restrictions. */
 uint32_t pio_sim_sm_rxfifo_get(const pio_sim_t *pio, uint8_t sm, uint8_t index);
-/** Write RX register-file entry `index` (host write in FJOIN_RX_GET mode). */
+/** Debug write to an RX slot, bypassing hardware access restrictions. */
 void pio_sim_sm_rxfifo_put(pio_sim_t *pio, uint8_t sm, uint8_t index, uint32_t word);
 #endif
 
@@ -672,10 +544,10 @@ uint8_t pio_sim_sm_get_tx_fifo_level(const pio_sim_t *pio, uint8_t sm);
 uint8_t pio_sim_sm_get_rx_fifo_level(const pio_sim_t *pio, uint8_t sm);
 
 /* Sticky FIFO-debug flags (FDEBUG), set on the event and cleared by the host. */
-#define PIO_FDEBUG_TXSTALL 0x1U /* SM stalled pulling from an empty TX FIFO    */
-#define PIO_FDEBUG_TXOVER 0x2U  /* host pushed to a full TX FIFO (lost)        */
-#define PIO_FDEBUG_RXUNDER 0x4U /* host popped from an empty RX FIFO           */
-#define PIO_FDEBUG_RXSTALL 0x8U /* SM stalled pushing to a full RX FIFO        */
+#define PIO_FDEBUG_TXSTALL 0x1U /**< Blocking read from empty TX. */
+#define PIO_FDEBUG_TXOVER 0x2U  /**< Host write to full TX. */
+#define PIO_FDEBUG_RXUNDER 0x4U /**< Host read from empty RX. */
+#define PIO_FDEBUG_RXSTALL 0x8U /**< Push to full RX. */
 
 /** Read the packed FDEBUG flags for `sm`. */
 uint8_t pio_sim_sm_get_fdebug(const pio_sim_t *pio, uint8_t sm);
@@ -707,23 +579,39 @@ void pio_sim_irq_clear(pio_sim_t *pio, uint8_t irq);
  * `wait 1 irq` from the host side). */
 void pio_sim_irq_force(pio_sim_t *pio, uint8_t irq, bool on);
 
-/* ── System interrupt lines (IRQ0 / IRQ1) ──────────────────────────────────────
- * The PIO raises two system interrupt lines from a set of sources (the INTR
- * register): per-SM RX-FIFO-not-empty, per-SM TX-FIFO-not-full, and the SM IRQ
- * flags, the low four on RP2040 and all eight on RP2350. Each line gates the
- * sources with its own enable (INTE) and OR-in force (INTF) mask. */
-#define PIO_INTR_SM_RXNEMPTY(sm) ((uint32_t)1U << (sm))       /* bits 0..3  */
-#define PIO_INTR_SM_TXNFULL(sm) ((uint32_t)1U << (4U + (sm))) /* bits 4..7  */
-#define PIO_INTR_SM_IRQ(i) ((uint32_t)1U << (8U + (i)))       /* bits 8..11 (v0) / 8..15 (v1) */
+/** IRQ source indices used by pio_sim_set_irqn_source_enabled. */
+typedef enum {
+    pis_sm0_rx_fifo_not_empty = 0, /**< SM0 RX has data. */
+    pis_sm1_rx_fifo_not_empty = 1, /**< SM1 RX has data. */
+    pis_sm2_rx_fifo_not_empty = 2, /**< SM2 RX has data. */
+    pis_sm3_rx_fifo_not_empty = 3, /**< SM3 RX has data. */
+    pis_sm0_tx_fifo_not_full = 4,  /**< SM0 TX has room. */
+    pis_sm1_tx_fifo_not_full = 5,  /**< SM1 TX has room. */
+    pis_sm2_tx_fifo_not_full = 6,  /**< SM2 TX has room. */
+    pis_sm3_tx_fifo_not_full = 7,  /**< SM3 TX has room. */
+    pis_interrupt0 = 8,            /**< Internal IRQ 0. */
+    pis_interrupt1 = 9,            /**< Internal IRQ 1. */
+    pis_interrupt2 = 10,           /**< Internal IRQ 2. */
+    pis_interrupt3 = 11,           /**< Internal IRQ 3. */
+#if PIO_SIM_HAS_INTR_IRQ8
+    pis_interrupt4 = 12, /**< Internal IRQ 4 on RP2350. */
+    pis_interrupt5 = 13, /**< Internal IRQ 5 on RP2350. */
+    pis_interrupt6 = 14, /**< Internal IRQ 6 on RP2350. */
+    pis_interrupt7 = 15, /**< Internal IRQ 7 on RP2350. */
+#endif
+} pio_interrupt_source_t;
+
+/* Bit masks for the INTR, INTE, INTF and INTS registers. */
+#define PIO_INTR_SM_RXNEMPTY(sm) ((uint32_t)1U << (sm))       /**< RX FIFO has data. */
+#define PIO_INTR_SM_TXNFULL(sm) ((uint32_t)1U << (4U + (sm))) /**< TX FIFO has room. */
+#define PIO_INTR_SM_IRQ(i) ((uint32_t)1U << (8U + (i)))       /**< Internal IRQ flag source. */
 
 /** Raw interrupt source word (INTR), independent of the enable/force masks. */
 uint32_t pio_sim_get_intr(const pio_sim_t *pio);
-/** Enable/disable the sources in `source_mask` on system line `line` (INTE),
- * toggling with `enabled`, matching the SDK's pio_set_irqn_source_mask_enabled
- * rather than replacing the whole register. */
+/** Toggle the PIO_INTR_* mask on line 0 or 1 without changing other sources. */
 void pio_sim_set_irqn_source_mask_enabled(pio_sim_t *pio, uint8_t line, uint32_t source_mask,
                                           bool enabled);
-/** Enable/disable a single source bit on `line` (SDK pio_set_irqn_source_enabled). */
+/** Toggle one source by index from pio_interrupt_source_t on line 0 or 1. */
 void pio_sim_set_irqn_source_enabled(pio_sim_t *pio, uint8_t line, uint32_t source, bool enabled);
 /** Read back the enable mask (INTE) for system line `line` (0 or 1). */
 uint32_t pio_sim_get_inte(const pio_sim_t *pio, uint8_t line);
@@ -741,42 +629,24 @@ bool pio_sim_get_irqn_asserted(const pio_sim_t *pio, uint8_t line);
 
 /** Advance the PIO by one system clock. */
 void pio_sim_tick(pio_sim_t *pio);
+/** Read elapsed system clocks. */
+uint64_t pio_sim_get_cycle(const pio_sim_t *pio);
+/** Number of instruction fetches from unallocated addresses. */
+uint64_t pio_sim_get_unwritten_fetches(const pio_sim_t *pio);
 
 /** Advance by `n` system clocks. */
 void pio_sim_run(pio_sim_t *pio, uint64_t n);
 
-/**
- * Run until the RX FIFO of `sm` is non-empty or `max_ticks` elapse.
- * Returns the number of ticks actually run; the caller checks rx_empty().
- */
+/** Run until RX has data or max_ticks elapse. Return the elapsed ticks. */
 uint64_t pio_sim_run_until_rx(pio_sim_t *pio, uint8_t sm, uint64_t max_ticks);
 
-/**
- * Run until the TX FIFO of `sm` is empty or `max_ticks` elapse. Returns the
- * number of ticks run. FIFO-level only: the SM may still be shifting out a
- * word it already pulled into the OSR; use pio_sim_run_until_tx_drained to
- * wait for that word as well.
- */
+/** Run until TX is empty or max_ticks elapse. OSR may still contain data. */
 uint64_t pio_sim_run_until_tx_empty(pio_sim_t *pio, uint8_t sm, uint64_t max_ticks);
 
-/**
- * Run until state machine `sm` stalls on an empty TX FIFO or `max_ticks`
- * elapse. This is the pico-sdk idiom for "all data actually shifted out". It clears
- * the sticky FDEBUG TXSTALL flag, ticks until it sets again (TX empty *and*
- * the OSR's last word consumed), and returns the number of ticks run. The
- * program must keep OUTing/PULLing for the stall to occur, as streaming
- * programs do; otherwise the call runs the full max_ticks.
- */
+/** Clear TXSTALL and run until it sets again or max_ticks elapse. Returns
+ * elapsed ticks. Use with a loop that stalls after sending its final word. */
 uint64_t pio_sim_run_until_tx_drained(pio_sim_t *pio, uint8_t sm, uint64_t max_ticks);
 
-/* ── Multi-PIO group ───────────────────────────────────────────────────────────
- * A device has more than one PIO block (RP2040: 2, RP2350: 3; PIO_SIM_NUM_PIO).
- * A group ties several blocks to one system clock so they advance in lockstep,
- * and (on RP2350) wires their inter-PIO IRQ links into a ring so block i's
- * `next` is block i+1 and its `prev` is block i-1 (wrapping), matching the
- * PIO0→PIO1→PIO2→PIO0 ordering. By default each block keeps its own pad model;
- * pio_sim_group_init_shared points all blocks at one shared pad set so they
- * drive and sample the same GPIOs (or bridge pins with a device hook). */
 /** A set of PIO blocks clocked in lockstep (and, on RP2350, IRQ-ring linked),
  * optionally sharing one pad set. */
 typedef struct {
@@ -787,12 +657,13 @@ typedef struct {
 } pio_sim_group_t;
 
 /** Initialise a group from `count` (1..PIO_SIM_NUM_PIO) already-initialised
- * blocks. On RP2350 this also wires the prev/next IRQ ring across them. */
+ * blocks with their private pads. This detaches them from any previous
+ * shared pads. On RP2350 it also connects the IRQ ring. */
 void pio_sim_group_init(pio_sim_group_t *g, pio_sim_t *const *blocks, uint8_t count);
 
-/** Like pio_sim_group_init, but also points every block at one shared pad set
- * (owned by the group) so the blocks drive and sample the same GPIOs. The shared
- * synchroniser is clocked once per group tick. */
+/** Create fresh shared pads and connect the IRQ ring. Blocks retain their
+ * output latches and input pipelines. For conflicting initial writes the
+ * last block wins. Configure pulls, functions and external drivers after joining. */
 void pio_sim_group_init_shared(pio_sim_group_t *g, pio_sim_t *const *blocks, uint8_t count);
 
 /** Advance every block in the group by one system clock (lockstep). */
@@ -801,11 +672,8 @@ void pio_sim_group_tick(pio_sim_group_t *g);
 /** Advance the whole group by `n` system clocks. */
 void pio_sim_group_run(pio_sim_group_t *g, uint64_t n);
 
-/** Enable state machines across every block in the group in one synchronised step:
- * `masks[i]` selects the SMs to enable on block `i`, and their clock dividers are
- * phase-aligned (as pio_sim_enable_sm_mask_in_sync does per block). Because the group
- * ticks all blocks in lockstep, SMs started this way run cycle-aligned across PIO
- * blocks, the multi-PIO analogue of an in-block synchronised start. */
+/** Start machines across the group in phase. masks[i] selects machines
+ * on block i. Equal dividers run in lockstep. */
 void pio_sim_group_enable_sm_mask_in_sync(pio_sim_group_t *g, const uint8_t *masks);
 
 /* ── DMA data requests ─────────────────────────────────────────────────────────
@@ -817,154 +685,10 @@ bool pio_sim_sm_is_dreq_tx(const pio_sim_t *pio, uint8_t sm);
 /** RX DREQ: true when the SM's RX FIFO holds a word to read. */
 bool pio_sim_sm_is_dreq_rx(const pio_sim_t *pio, uint8_t sm);
 
-/* ── Instruction encoding helpers (match pico-sdk pio_encode_*) ────────────── */
-
-/** Encode a JMP to `addr` under `condition` (SDK pio_encode_jmp). */
-uint16_t pio_sim_encode_jmp(uint8_t condition, uint8_t addr);
-/** Encode a SET of `dest` to the 5-bit `value` (SDK pio_encode_set). */
-uint16_t pio_sim_encode_set(uint8_t dest, uint8_t value);
-/** Encode an OUT of `count` bits to `dest` (SDK pio_encode_out). */
-uint16_t pio_sim_encode_out(uint8_t dest, uint8_t count);
-/** Encode an IN of `count` bits from `src` (SDK pio_encode_in). */
-uint16_t pio_sim_encode_in(uint8_t src, uint8_t count);
-/** Encode a PUSH (SDK pio_encode_push): `if_full` conditions on the threshold,
- * `block` stalls on a full RX FIFO. */
-uint16_t pio_sim_encode_push(bool if_full, bool block);
-/** Encode a PULL (SDK pio_encode_pull): `if_empty` conditions on the threshold,
- * `block` stalls on an empty TX FIFO. */
-uint16_t pio_sim_encode_pull(bool if_empty, bool block);
-/** Encode a MOV of `src` to `dest` applying `op` (none/invert/reverse; SDK
- * pio_encode_mov and its _not / _reverse variants). */
-uint16_t pio_sim_encode_mov(uint8_t dest, uint8_t op, uint8_t src);
-#if PIO_SIM_HAS_RXFIFO_MOV
-/* RP2350 indexed RX-FIFO moves. `_y` forms take the index from scratch register
- * Y (low 2 bits); the others use the literal `index` (0..3). */
-/** Encode `mov rxfifo[index], isr` (RP2350 indexed RX-FIFO put). */
-uint16_t pio_sim_encode_mov_to_rxfifo(uint8_t index); /* rxfifo[index] <- ISR */
-/** Encode `mov osr, rxfifo[index]` (RP2350 indexed RX-FIFO get). */
-uint16_t pio_sim_encode_mov_from_rxfifo(uint8_t index); /* OSR <- rxfifo[index] */
-/** As pio_sim_encode_mov_to_rxfifo, but the index comes from scratch register Y. */
-uint16_t pio_sim_encode_mov_to_rxfifo_y(void); /* rxfifo[y] <- ISR     */
-/** As pio_sim_encode_mov_from_rxfifo, but the index comes from scratch register Y. */
-uint16_t pio_sim_encode_mov_from_rxfifo_y(void); /* OSR <- rxfifo[y]     */
-#endif
-/** Encode an IRQ set/clear of flag `index` (SDK pio_encode_irq_set /
- * _irq_clear / _irq_wait): `clear` clears the flag, `wait` blocks until it
- * clears again. */
-uint16_t pio_sim_encode_irq(bool clear, bool wait, uint8_t index);
-/** IRQ with the index made SM-relative (the `rel` form): the low two bits of
- * `index` have the SM number added (mod 4) at execution time. */
-uint16_t pio_sim_encode_irq_rel(bool clear, bool wait, uint8_t index);
-/** Encode a WAIT for `polarity` on `source` (GPIO/PIN/IRQ) at `index` (SDK
- * pio_encode_wait_gpio / _wait_pin / _wait_irq). */
-uint16_t pio_sim_encode_wait(uint8_t polarity, uint8_t source, uint8_t index);
-/** WAIT on an SM-relative IRQ index (`wait <pol> irq <index> rel`). */
-uint16_t pio_sim_encode_wait_irq_rel(uint8_t polarity, uint8_t index);
-#if PIO_SIM_HAS_WAIT_JMPPIN
-/** RP2350: WAIT on the JMP pin (PINCTRL jmp_pin) plus `index` (`wait <pol>
- * jmppin` or `wait <pol> jmppin + <index>`). */
-uint16_t pio_sim_encode_wait_jmppin(uint8_t polarity, uint8_t index);
-#endif
-/** Encode a NOP (SDK pio_encode_nop): assembles as `mov y, y`. */
-uint16_t pio_sim_encode_nop(void);
-
-/** Execute one instruction immediately on `sm` (like pio_sm_exec / an
- * SMx_INSTR write). Side-set applies, but the instruction's delay field is
- * ignored, as on silicon, where forced instructions skip their delay cycles
- * (RP2040 datasheet §3.4.5.2). Instructions injected via OUT/MOV EXEC *do*
- * execute their delay. PC only changes if the instruction writes it; a
- * stalling instruction latches and is retried on the SM's own cycles. */
+/** Execute a host instruction immediately. Side-set applies and delay is
+ * ignored. A stalled word retries every system tick, even while disabled.
+ * The next host word replaces a stalled one. Only explicit PC writes redirect
+ * execution. MOV EXEC and OUT EXEC issue their word on a later SM cycle. */
 void pio_sim_sm_exec(pio_sim_t *pio, uint8_t sm, uint16_t insn);
-
-/* Side-set / delay field positions and operand encodings. */
-#define PIO_OP_JMP 0U
-#define PIO_OP_WAIT 1U
-#define PIO_OP_IN 2U
-#define PIO_OP_OUT 3U
-#define PIO_OP_PUSHPULL 4U
-#define PIO_OP_MOV 5U
-#define PIO_OP_IRQ 6U
-#define PIO_OP_SET 7U
-
-/* JMP conditions */
-#define PIO_COND_ALWAYS 0U
-#define PIO_COND_NOTX 1U    /* !X      */
-#define PIO_COND_XDEC 2U    /* X--     */
-#define PIO_COND_NOTY 3U    /* !Y      */
-#define PIO_COND_YDEC 4U    /* Y--     */
-#define PIO_COND_XNEY 5U    /* X != Y  */
-#define PIO_COND_PIN 6U     /* branch on input pin */
-#define PIO_COND_NOTOSRE 7U /* !OSRE (output shift count < threshold) */
-
-/* IN sources / OUT-MOV-SET destinations (subset shared encodings) */
-#define PIO_SRC_PINS 0U
-#define PIO_SRC_X 1U
-#define PIO_SRC_Y 2U
-#define PIO_SRC_NULL 3U
-#define PIO_SRC_STATUS 5U
-#define PIO_SRC_ISR 6U
-#define PIO_SRC_OSR 7U
-
-/* Generic destination aliases (OUT/SET numbering); kept for compatibility.
- * OUT and MOV number some destinations differently; use the per-instruction
- * families below where the instruction matters. */
-#define PIO_DST_PINS 0U
-#define PIO_DST_X 1U
-#define PIO_DST_Y 2U
-#define PIO_DST_NULL 3U
-#define PIO_DST_PINDIRS 4U
-#define PIO_DST_EXEC 4U /* MOV numbering; same value as PIO_DST_PINDIRS */
-#define PIO_DST_PC 5U
-#define PIO_DST_ISR 6U
-#define PIO_DST_OSR 7U
-
-/* OUT instruction destinations. */
-#define PIO_OUT_DST_PINS 0U
-#define PIO_OUT_DST_X 1U
-#define PIO_OUT_DST_Y 2U
-#define PIO_OUT_DST_NULL 3U
-#define PIO_OUT_DST_PINDIRS 4U
-#define PIO_OUT_DST_PC 5U
-#define PIO_OUT_DST_ISR 6U
-#define PIO_OUT_DST_EXEC 7U
-
-/* MOV instruction destinations (PINDIRS is RP2350-only; EXEC differs from OUT). */
-#define PIO_MOV_DST_PINS 0U
-#define PIO_MOV_DST_X 1U
-#define PIO_MOV_DST_Y 2U
-#define PIO_MOV_DST_PINDIRS 3U
-#define PIO_MOV_DST_EXEC 4U
-#define PIO_MOV_DST_PC 5U
-#define PIO_MOV_DST_ISR 6U
-#define PIO_MOV_DST_OSR 7U
-
-#if PIO_SIM_HAS_RXFIFO_MOV
-/* Indexed RX-FIFO MOV operand bits (RP2350; shares the PUSH/PULL opcode).
- * Plain PUSH/PULL encode operand bit 4 as 0, so it discriminates the two. */
-#define PIO_MOV_RXFIFO_BIT 0x10U /* 1 = indexed RX-FIFO MOV, 0 = PUSH/PULL     */
-#define PIO_MOV_RXFIFO_GET 0x80U /* 1 = OSR <- rxfifo[idx], 0 = rxfifo[idx] <- ISR */
-#define PIO_MOV_RXFIFO_IDX 0x08U /* 1 = literal index in bits [1:0], 0 = Y     */
-#endif
-
-/* WAIT sources */
-#define PIO_WAIT_GPIO 0U
-#define PIO_WAIT_PIN 1U
-#define PIO_WAIT_IRQ 2U
-#define PIO_WAIT_JMPPIN 3U /* RP2350: wait on jmp_pin + index */
-
-/* IRQ / WAIT-IRQ index field, bits [4:3] select the addressing mode; bits [2:0]
- * are the IRQ flag index.
- *   0x00 = this PIO    0x10 = SM-relative    0x08 = previous PIO    0x18 = next PIO
- * prev/next address a neighbouring PIO block, linked via pio_sim_set_irq_neighbors
- * or pio_sim_group_init; an unlinked direction has no effect. */
-#define PIO_IRQ_MODE_MASK 0x18U
-#define PIO_IRQ_REL 0x10U
-#define PIO_IRQ_PREV 0x08U
-#define PIO_IRQ_NEXT 0x18U
-
-/* MOV operations */
-#define PIO_MOV_NONE 0U
-#define PIO_MOV_INVERT 1U
-#define PIO_MOV_REVERSE 2U
 
 #endif /* PIO_SIM_H */

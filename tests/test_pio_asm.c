@@ -1,10 +1,5 @@
-/* test_pio_asm.c: PIO assembler tests.
- *
- * Verifies the assembler against the production SWD PIO programs: it checks
- * the emitted instruction words against independently hand-derived encodings,
- * resolves labels and side-set, and then runs the assembled programs on the
- * simulator to confirm they behave (clock + data on the pads). */
-
+/* SPDX-License-Identifier: MIT */
+#include "invalid_cases.h"
 #include "unity.h"
 
 #include "pio_asm.h"
@@ -13,7 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 
-/* Verbatim copies of the production SWD programs (src/pio/swd.pio). */
+/* SWD fixtures exercise both encoding and execution. */
 static const char *SWD_WRITE = ".program swd_write\n"
                                ".side_set 1\n"
                                ".wrap_target\n"
@@ -180,7 +175,7 @@ static void test_unknown_mnemonic_reports_line(void)
 static void test_assemble_irq_rel(void)
 {
     pio_program_t p;
-    const char *src = ".program rel\n"
+    const char *src = ".program relative_irq\n"
                       "    irq set 0 rel\n"
                       "    wait 1 irq 2 rel\n";
     TEST_ASSERT_TRUE_MESSAGE(pio_asm_assemble(src, NULL, &p), p.error);
@@ -196,7 +191,7 @@ static void test_assemble_irq_rel(void)
 static void test_assemble_mov_rxfifo(void)
 {
     pio_program_t p;
-    const char *src = ".program rx\n"
+    const char *src = ".program indexed_rx\n"
                       ".fifo putget\n" /* pioasm requires an RX put/get join for rxfifo[] */
                       "    mov rxfifo[1], isr\n"
                       "    mov osr, rxfifo[2]\n"
@@ -337,7 +332,7 @@ static void test_jmp_conditions(void)
                       "    jmp x!=y t\n"
                       "    jmp pin t\n"
                       "    jmp !osre t\n"
-                      "    jmp 9\n"; /* numeric target */
+                      "    jmp 8\n"; /* final instruction */
     pio_program_t p;
     TEST_ASSERT_TRUE_MESSAGE(pio_asm_assemble(src, NULL, &p), p.error);
     TEST_ASSERT_EQUAL_UINT8(9U, p.count);
@@ -349,7 +344,7 @@ static void test_jmp_conditions(void)
     TEST_ASSERT_EQUAL_HEX16(pio_sim_encode_jmp(PIO_COND_XNEY, 0), p.insns[5]);
     TEST_ASSERT_EQUAL_HEX16(pio_sim_encode_jmp(PIO_COND_PIN, 0), p.insns[6]);
     TEST_ASSERT_EQUAL_HEX16(pio_sim_encode_jmp(PIO_COND_NOTOSRE, 0), p.insns[7]);
-    TEST_ASSERT_EQUAL_HEX16(pio_sim_encode_jmp(PIO_COND_ALWAYS, 9), p.insns[8]);
+    TEST_ASSERT_EQUAL_HEX16(pio_sim_encode_jmp(PIO_COND_ALWAYS, 8), p.insns[8]);
 }
 
 /* wait gpio / pin / irq sources all encode. */
@@ -496,24 +491,23 @@ static void test_numeric_literal_overflow_rejected(void)
     TEST_ASSERT_TRUE(pio_asm_assemble(".program p\n.define A 0xFFFFFFFF\n set x, 1\n", NULL, &p));
 }
 
-/* Deeply nested parentheses must fail cleanly via the depth guard rather than
- * recursing until the stack is exhausted (found by fuzzing). */
 static void test_expression_deep_nesting_bounded(void)
 {
-    char src[256];
-    size_t k = 0;
-    const char *pre = ".program p\n set x, ";
-    for (const char *q = pre; *q; q++) {
-        src[k++] = *q;
-    }
-    for (int i = 0; i < 100; i++) {
-        src[k++] = '(';
-    }
-    src[k++] = '1';
-    src[k++] = '\n';
-    src[k] = '\0';
     pio_program_t p;
-    TEST_ASSERT_FALSE(pio_asm_assemble(src, NULL, &p)); /* no crash, graceful reject */
+    const char *definitions =
+        ".program p\n"
+        ".define A (((((((((((((((((((((((((((((((((((1)))))))))))))))))))))))))))))))))))\n"
+        ".define B (((((((((((((((((((((((((((((((((((A)))))))))))))))))))))))))))))))))))\n"
+        "set x, B\n";
+    TEST_ASSERT_FALSE(pio_asm_assemble(definitions, NULL, &p));
+    TEST_ASSERT_NOT_NULL(strstr(p.error, "nesting limit"));
+
+    const char *minus =
+        ".program p\nset x, (----------------------------------------------------------------1)\n";
+    TEST_ASSERT_FALSE(pio_asm_assemble(minus, NULL, &p));
+    TEST_ASSERT_NOT_NULL(strstr(p.error, "nesting limit"));
+    TEST_ASSERT_TRUE_MESSAGE(pio_asm_assemble(".program p\nset x, (----1)\n", NULL, &p), p.error);
+    TEST_ASSERT_EQUAL_HEX16(pio_sim_encode_set(PIO_DST_X, 1), p.insns[0]);
 }
 
 /* Loading a program at an offset where it would not fit in the 32-word
@@ -567,7 +561,8 @@ static void test_hex_comments_and_case(void)
 {
     const char *src = ".program h\n"
                       "    set x, 0x1F   ; a trailing comment\n"
-                      "    JMP 0x2\n"; /* upper-case mnemonic */
+                      "    JMP 0x2\n"
+                      "    nop\n";
     pio_program_t p;
     TEST_ASSERT_TRUE_MESSAGE(pio_asm_assemble(src, NULL, &p), p.error);
     TEST_ASSERT_EQUAL_HEX16(pio_sim_encode_set(1, 31), p.insns[0]);
@@ -616,11 +611,11 @@ static void test_assemble_expressions(void)
                       ".define N (BASE * 2 + 1)\n" /* 9 */
                       ".program ex\n"
                       "top:\n"
-                      "    set x, N\n"            /* 9                    */
-                      "    set y, (1 << 4) - 1\n" /* 15                   */
-                      "    set x, (0x0F & 6)\n"   /* 6                    */
-                      "    set y, (BASE | 3)\n"   /* 7                    */
-                      "    jmp top + 1\n";        /* target 1 (bare expr) */
+                      "    set x, N\n"              /* 9                    */
+                      "    set y, ((1 << 4) - 1)\n" /* 15                   */
+                      "    set x, (0x0F & 6)\n"     /* 6                    */
+                      "    set y, (BASE | 3)\n"     /* 7                    */
+                      "    jmp top + 1\n";          /* target 1 (bare expr) */
     pio_program_t p;
     TEST_ASSERT_TRUE_MESSAGE(pio_asm_assemble(src, NULL, &p), p.error);
     TEST_ASSERT_EQUAL_UINT8(5U, p.count);
@@ -661,39 +656,31 @@ static void test_assemble_directives_and_apply(void)
 
     pio_sim_init(&pio); /* the file-scope pio, freshly inited for this apply */
     pio_asm_apply_program_config(&pio, 0, &p);
-    TEST_ASSERT_EQUAL_INT(PIO_SHIFT_LEFT, pio.sm[0].out_dir);
-    TEST_ASSERT_TRUE(pio.sm[0].autopull);
-    TEST_ASSERT_EQUAL_UINT8(16U, pio.sm[0].pull_thresh);
-    TEST_ASSERT_EQUAL_INT(PIO_SHIFT_RIGHT, pio.sm[0].in_dir);
-    TEST_ASSERT_FALSE(pio.sm[0].autopush);
-    TEST_ASSERT_EQUAL_UINT8(8U, pio.sm[0].push_thresh);
-    TEST_ASSERT_EQUAL_UINT16(2U, pio.sm[0].clkdiv_int);
-    TEST_ASSERT_EQUAL_UINT8(128U, pio.sm[0].clkdiv_frac);
+    TEST_ASSERT_EQUAL_INT(PIO_SHIFT_LEFT, pio_sim_sm_get_config(&pio, 0).out_dir);
+    TEST_ASSERT_TRUE(pio_sim_sm_get_config(&pio, 0).autopull);
+    TEST_ASSERT_EQUAL_UINT8(16U, pio_sim_sm_get_config(&pio, 0).pull_thresh);
+    TEST_ASSERT_EQUAL_INT(PIO_SHIFT_RIGHT, pio_sim_sm_get_config(&pio, 0).in_dir);
+    TEST_ASSERT_FALSE(pio_sim_sm_get_config(&pio, 0).autopush);
+    TEST_ASSERT_EQUAL_UINT8(8U, pio_sim_sm_get_config(&pio, 0).push_thresh);
+    TEST_ASSERT_EQUAL_UINT16(2U, pio_sim_sm_get_config(&pio, 0).clkdiv_int);
+    TEST_ASSERT_EQUAL_UINT8(128U, pio_sim_sm_get_config(&pio, 0).clkdiv_frac);
     /* .out / .set carry pin counts (sm_config_set_{out,set}_pin_count). */
-    TEST_ASSERT_EQUAL_UINT8(6U, pio.sm[0].out_count);
-    TEST_ASSERT_EQUAL_UINT8(5U, pio.sm[0].set_count);
+    TEST_ASSERT_EQUAL_UINT8(6U, pio_sim_sm_get_config(&pio, 0).out_count);
+    TEST_ASSERT_EQUAL_UINT8(5U, pio_sim_sm_get_config(&pio, 0).set_count);
 #if PIO_SIM_HAS_IN_PIN_COUNT
-    TEST_ASSERT_EQUAL_UINT8(32U, pio.sm[0].in_count); /* .in 32 → unmasked */
+    TEST_ASSERT_EQUAL_UINT8(32U, pio_sim_sm_get_config(&pio, 0).in_count); /* .in 32 → unmasked */
 #endif
 }
 
-/* .clock_div encodes the divider fraction exactly as sm_config_set_clkdiv (and
- * the SDK default) do, rounding to the nearest 1/256. 2.502 -> frac 129, so both
- * config paths agree. */
-static void test_clock_div_matches_set_clkdiv(void)
+/* pioasm 2.1 emits sm_config_set_clkdiv_int_frac(&c, 2, 128). */
+static void test_clock_div_uses_pioasm_fraction(void)
 {
     pio_program_t p;
-    TEST_ASSERT_TRUE_MESSAGE(pio_asm_assemble(".program s\n.clock_div 2.502\n    nop\n", NULL, &p),
+    TEST_ASSERT_TRUE_MESSAGE(pio_asm_assemble(".program s\n.clock_div 2.502\nnop\n", NULL, &p),
                              p.error);
-    pio_sim_init(&pio); /* the file-scope pio, freshly inited for this apply */
     pio_asm_apply_program_config(&pio, 0, &p);
-
-    pio_sm_config cfg = pio_get_default_sm_config();
-    sm_config_set_clkdiv(&cfg, 2.502F);
-
-    TEST_ASSERT_EQUAL_UINT16(cfg.clkdiv_int, pio.sm[0].clkdiv_int);
-    TEST_ASSERT_EQUAL_UINT8(cfg.clkdiv_frac, pio.sm[0].clkdiv_frac);
-    TEST_ASSERT_EQUAL_UINT8(129U, pio.sm[0].clkdiv_frac);
+    TEST_ASSERT_EQUAL_UINT16(2U, pio_sim_sm_get_config(&pio, 0).clkdiv_int);
+    TEST_ASSERT_EQUAL_UINT8(128U, pio_sim_sm_get_config(&pio, 0).clkdiv_frac);
 }
 
 #if PIO_SIM_HAS_IRQ_STATUS && PIO_SIM_HAS_IRQ_PREVNEXT
@@ -722,8 +709,9 @@ static void test_mov_status_irq_next_prev_directive(void)
     TEST_ASSERT_TRUE(
         pio_asm_assemble(".program s\n.mov_status irq next set 3\n    nop\n", NULL, &p));
     pio_asm_apply_program_config(&pio, 0, &p);
-    TEST_ASSERT_EQUAL_UINT8((uint8_t)PIO_STATUS_IRQ_SET_NEXT, pio.sm[0].status_sel);
-    TEST_ASSERT_EQUAL_UINT8(3U, pio.sm[0].status_n);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)PIO_STATUS_IRQ_SET_NEXT,
+                            pio_sim_sm_get_config(&pio, 0).status_sel);
+    TEST_ASSERT_EQUAL_UINT8(3U, pio_sim_sm_get_config(&pio, 0).status_n);
 }
 #endif
 
@@ -830,11 +818,15 @@ static void test_define_not_leaked_from_other_program(void)
     TEST_ASSERT_TRUE_MESSAGE(pio_asm_assemble(src, "a", &p), p.error);
     TEST_ASSERT_EQUAL_HEX16(pio_sim_encode_set(PIO_DST_X, 7), p.insns[0]);
     TEST_ASSERT_FALSE(pio_asm_assemble(src, "b", &p)); /* LOCAL is a's alone */
-    /* PUBLIC defines (and top-level ones) stay global. */
+    /* Only top-level defines are global. */
     const char *src2 = ".define TOP 3\n"
                        ".program a\n.define public SHARED 5\n    set x, SHARED\n"
                        ".program b\n    set x, (SHARED + TOP)\n";
-    TEST_ASSERT_TRUE_MESSAGE(pio_asm_assemble(src2, "b", &p), p.error);
+    TEST_ASSERT_FALSE(pio_asm_assemble(src2, "b", &p));
+    const char *src3 = ".define TOP 3\n"
+                       ".program a\n.define public SHARED 7\nnop\n"
+                       ".program b\n.define public SHARED 5\nset x, (SHARED + TOP)\n";
+    TEST_ASSERT_TRUE_MESSAGE(pio_asm_assemble(src3, "b", &p), p.error);
     TEST_ASSERT_EQUAL_HEX16(pio_sim_encode_set(PIO_DST_X, 8), p.insns[0]);
 }
 
@@ -969,9 +961,9 @@ static void test_instruction_operand_range_errors(void)
     TEST_ASSERT_FALSE(pio_asm_assemble(".program t\n    out pins, 0\n", NULL, &p));
     TEST_ASSERT_TRUE(strstr(p.error, "out count out of range") != NULL);
     /* In-range operands still assemble, including count 32 (encoded as field 0). */
-    TEST_ASSERT_TRUE(pio_asm_assemble(".program t\n    jmp 31\n    wait 1 gpio 31\n"
+    TEST_ASSERT_TRUE(pio_asm_assemble(".program t\n.pio_version 0\n    jmp 6\n    wait 1 gpio 31\n"
                                       "    wait 0 irq 7\n    irq 7\n    set x, 31\n"
-                                      "    in pins, 32\n    out pins, 1\n.pio_version 0\n",
+                                      "    in pins, 32\n    out pins, 1\n",
                                       NULL, &p));
 }
 
@@ -1146,8 +1138,7 @@ static void test_label_define_name_collision_rejected(void)
 }
 
 #if PIO_SIM_HAS_RXFIFO_MOV
-/* The rxfifo index is a 2-bit field; pioasm rejects an index above 3 rather than
- * silently masking it (as every other operand path here already does). */
+/* RP2350 11.4.8 and 11.4.9 specify four valid register indices. */
 static void test_rxfifo_index_out_of_range_rejected(void)
 {
     pio_program_t p;
@@ -1161,9 +1152,6 @@ static void test_rxfifo_index_out_of_range_rejected(void)
 }
 #endif /* PIO_SIM_HAS_RXFIFO_MOV */
 
-/* v0.2.0 pioasm error-parity: inputs real pioasm rejects that the assembler used
- * to accept. The bit-exact differential can't see these (it only compares
- * pioasm-accepted programs), so they are pinned here as negative tests. */
 static void test_error_parity_directives(void)
 {
     pio_program_t p;
@@ -1227,15 +1215,41 @@ static void test_error_parity_v1(void)
 }
 #endif /* PIO_SIM_PIO_VERSION >= 1 */
 
-/* pioasm separates the `public` keyword from the label by any whitespace, so a
- * tab must work, not only a space. */
-static void test_public_label_tab_separator(void)
+/* pioasm 2.1 accepts these forms, but they cannot express the requested
+ * operation on the selected hardware. See docs/assembler.md. */
+static void test_unsupported_operands_are_diagnosed(void)
 {
     pio_program_t p;
-    TEST_ASSERT_TRUE_MESSAGE(pio_asm_assemble(".program t\npublic\tfoo:\n    nop\n", NULL, &p),
-                             p.error);
-    TEST_ASSERT_EQUAL_UINT8(1U, p.public_count);
-    TEST_ASSERT_EQUAL_STRING("foo", p.public_labels[0].name);
+    TEST_ASSERT_FALSE(pio_asm_assemble(".program t\nnop side 0\n", NULL, &p));
+    TEST_ASSERT_FALSE(
+        pio_asm_assemble(".program t\n.pio_version 0\n.mov_status irq set 0\nnop\n", NULL, &p));
+#if PIO_SIM_HAS_RXFIFO_MOV
+    TEST_ASSERT_FALSE(
+        pio_asm_assemble(".program t\n.fifo putget\nmov osr, !rxfifo[1]\n", NULL, &p));
+    TEST_ASSERT_FALSE(
+        pio_asm_assemble(".program t\n.fifo putget\nmov rxfifo[y], ::isr\n", NULL, &p));
+#endif
+    TEST_ASSERT_TRUE(pio_asm_assemble(".program t\n.word 0x001f\n", NULL, &p));
+    TEST_ASSERT_EQUAL_HEX16(pio_sim_encode_jmp(PIO_COND_ALWAYS, 31), p.insns[0]);
+}
+
+static void test_public_symbol_spellings(void)
+{
+    pio_program_t p;
+    const char *source = ".pio_version rp2040\n"
+                         ".define *Width 4\n"
+                         ".program t\n"
+                         ".define * Number 1\n"
+                         "PuBliC\tFoo: set x, Width\n"
+                         "*Loop: in pins, Number\n"
+                         "jmp Loop\n";
+    TEST_ASSERT_TRUE_MESSAGE(pio_asm_assemble(source, NULL, &p), p.error);
+    TEST_ASSERT_EQUAL_UINT8(2, p.public_count);
+    TEST_ASSERT_EQUAL_STRING("Foo", p.public_labels[0].name);
+    TEST_ASSERT_EQUAL_STRING("Loop", p.public_labels[1].name);
+    TEST_ASSERT_EQUAL_HEX16(pio_sim_encode_set(PIO_DST_X, 4), p.insns[0]);
+    TEST_ASSERT_EQUAL_HEX16(pio_sim_encode_in(PIO_SRC_PINS, 1), p.insns[1]);
+    TEST_ASSERT_EQUAL_HEX16(pio_sim_encode_jmp(PIO_COND_ALWAYS, 1), p.insns[2]);
 }
 
 /* A block-comment open/close sequence inside a ';' or '//' line comment is inert:
@@ -1256,16 +1270,14 @@ static void test_line_comment_hides_block_comment_marker(void)
     TEST_ASSERT_EQUAL_UINT8(2U, p.count);
 }
 
-/* .lang_opt and unknown directives are ignored for forward compatibility (real
- * pioasm .pio files carry .lang_opt); surrounding instructions still assemble. */
-static void test_lang_opt_and_unknown_directive_ignored(void)
+static void test_lang_opt_ignored_and_unknown_directive_rejected(void)
 {
     pio_program_t p;
     const char *src = ".program t\n"
                       ".lang_opt c sm_config = foo\n"
-                      ".some_future_directive 1 2 3\n"
                       "    set x, 1\n"
                       "    set y, 2\n";
+    TEST_ASSERT_FALSE(pio_asm_assemble(".program t\n.some_future_directive 1\nnop\n", NULL, &p));
     TEST_ASSERT_TRUE_MESSAGE(pio_asm_assemble(src, NULL, &p), p.error);
     TEST_ASSERT_EQUAL_UINT8(2U, p.count);
     TEST_ASSERT_EQUAL_HEX16(pio_sim_encode_set(PIO_DST_X, 1), p.insns[0]);
@@ -1414,9 +1426,54 @@ static void test_forward_define_does_not_shift_labels(void)
     TEST_ASSERT_EQUAL_UINT8(without.public_labels[0].index, with_def.public_labels[0].index);
 }
 
+static void test_invalid_sources_are_rejected(void)
+{
+    for (size_t i = 0; i < sizeof(invalid_cases) / sizeof(invalid_cases[0]); i++) {
+        pio_program_t p;
+        TEST_ASSERT_FALSE_MESSAGE(pio_asm_assemble(invalid_cases[i].source, NULL, &p),
+                                  invalid_cases[i].name);
+        TEST_ASSERT_FALSE(p.ok);
+        TEST_ASSERT_TRUE(p.error[0] != '\0');
+        TEST_ASSERT_GREATER_THAN_INT(0, p.error_line);
+    }
+}
+
+static void test_pioasm_operator_spacing(void)
+{
+    const char *src = ".program aliases\n.side_set 1 optional\nset x, one[2]\n"
+                      "set y, ZERO\njmp ! x 0\njmp x -- 0\njmp x != y 0\n"
+                      "mov x, ~ y\nmov osr, :: isr\nnop side 1\nnop[1] sideset zero\n"
+                      "nop side_set 1[2]\n";
+    pio_program_t p;
+    TEST_ASSERT_TRUE_MESSAGE(pio_asm_assemble(src, NULL, &p), p.error);
+    const uint16_t expected[] = {0xE221, 0xE040, 0x0020, 0x0040, 0x00A0,
+                                 0xA02A, 0xA0F6, 0xB842, 0xB142, 0xBA42};
+    TEST_ASSERT_EQUAL_UINT8(sizeof(expected) / sizeof(expected[0]), p.count);
+    TEST_ASSERT_EQUAL_HEX16_ARRAY(expected, p.insns, p.count);
+}
+
+static void test_long_lines_and_unterminated_blocks(void)
+{
+    pio_program_t p;
+    char src[512];
+    (void)snprintf(src, sizeof(src), ".program t\nnop /*%0300d*/ [2]\n", 1);
+    TEST_ASSERT_TRUE_MESSAGE(pio_asm_assemble(src, NULL, &p), p.error);
+    TEST_ASSERT_EQUAL_HEX16(0xA242U, p.insns[0]);
+    (void)snprintf(src, sizeof(src), ".program t\nset x, %0300d\n", 1);
+    TEST_ASSERT_FALSE(pio_asm_assemble(src, NULL, &p));
+    TEST_ASSERT_EQUAL_INT(2, p.error_line);
+    TEST_ASSERT_FALSE(pio_asm_assemble(".program t\nnop\n/*", NULL, &p));
+    TEST_ASSERT_FALSE(pio_asm_assemble(".program t\nnop\n% c-sdk {\n", NULL, &p));
+    TEST_ASSERT_FALSE(pio_asm_assemble(NULL, NULL, &p));
+    TEST_ASSERT_FALSE(pio_asm_assemble(src, NULL, NULL));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_invalid_sources_are_rejected);
+    RUN_TEST(test_pioasm_operator_spacing);
+    RUN_TEST(test_long_lines_and_unterminated_blocks);
     RUN_TEST(test_assemble_swd_write_encoding);
     RUN_TEST(test_assemble_swd_read_encoding);
     RUN_TEST(test_jmp_relocated_by_offset);
@@ -1459,7 +1516,7 @@ int main(void)
     RUN_TEST(test_assemble_comments_and_binary);
     RUN_TEST(test_assemble_expressions);
     RUN_TEST(test_assemble_directives_and_apply);
-    RUN_TEST(test_clock_div_matches_set_clkdiv);
+    RUN_TEST(test_clock_div_uses_pioasm_fraction);
 #if PIO_SIM_HAS_IRQ_STATUS && PIO_SIM_HAS_IRQ_PREVNEXT
     RUN_TEST(test_mov_status_irq_next_prev_directive);
 #endif
@@ -1494,9 +1551,10 @@ int main(void)
 #if PIO_SIM_PIO_VERSION >= 1
     RUN_TEST(test_error_parity_v1);
 #endif
-    RUN_TEST(test_public_label_tab_separator);
+    RUN_TEST(test_unsupported_operands_are_diagnosed);
+    RUN_TEST(test_public_symbol_spellings);
     RUN_TEST(test_line_comment_hides_block_comment_marker);
-    RUN_TEST(test_lang_opt_and_unknown_directive_ignored);
+    RUN_TEST(test_lang_opt_ignored_and_unknown_directive_rejected);
     RUN_TEST(test_define_forward_label_reference);
     RUN_TEST(test_define_forward_define_reference);
     RUN_TEST(test_define_lazy_undefined_and_cycle);

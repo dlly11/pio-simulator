@@ -294,8 +294,10 @@ static void test_irq_on_complete_and_ack(void)
     TEST_ASSERT_EQUAL_HEX32(0U, pio_dma_get_intr(&dma));
     /* INTF forces a line regardless of INTR. */
     pio_dma_irqn_force_channel(&dma, 1, 5, true);
+    TEST_ASSERT_EQUAL_HEX32(1U << 5U, pio_dma_get_intf(&dma, 1));
     TEST_ASSERT_EQUAL_HEX32(1U << 5U, pio_dma_get_ints(&dma, 1));
     pio_dma_irqn_force_channel(&dma, 1, 5, false);
+    TEST_ASSERT_EQUAL_HEX32(0, pio_dma_get_intf(&dma, 1));
     TEST_ASSERT_EQUAL_HEX32(0U, pio_dma_get_ints(&dma, 1));
 }
 
@@ -350,6 +352,7 @@ static void test_abort_midstream_and_retrigger(void)
      * reprogram addresses and run to completion. */
     pio_sim_sm_clear_fifos(&pio, 0);
     pio_sim_sm_restart(&pio, 0);
+    pio_sim_sm_set_pc(&pio, 0, 0); /* SM_RESTART leaves the interrupted PC intact. */
     configure_echo_pair(in, out, 4);
     tick_all(150);
     TEST_ASSERT_FALSE(pio_dma_channel_is_busy(&dma, 1));
@@ -417,7 +420,7 @@ static void test_single_channel_abort(void)
 static void test_sniffer_crc32_check_value(void)
 {
     /* Standard CRC-32 check: "123456789" -> 0xCBF43926, via the reflected
-     * update (CALC=CRC32R), seed 0xFFFFFFFF, OUT_INV on readback. */
+     * update (CALC=CRC32R), seed 0xFFFFFFFF, OUT_REV and OUT_INV on readback. */
     static const char msg[] = "123456789";
     static uint8_t dst[9];
     dma_channel_config c;
@@ -426,6 +429,7 @@ static void test_sniffer_crc32_check_value(void)
     channel_config_set_write_increment(&c, true);
     channel_config_set_sniff_enable(&c, true);
     pio_dma_sniffer_enable(&dma, 0, PIO_DMA_SNIFF_CRC32R, false);
+    pio_dma_sniffer_set_output_reverse_enabled(&dma, true);
     pio_dma_sniffer_set_output_invert_enabled(&dma, true);
     pio_dma_sniffer_set_data_accumulator(&dma, 0xFFFFFFFFU);
     /* uintptr_t launders away const (the API takes void*) without tripping
@@ -496,7 +500,9 @@ static void test_sniffer_crc16r_check_value(void)
     pio_dma_addr_t msg_addr = pio_dma_addr_mem((void *)(uintptr_t)msg);
     pio_dma_channel_configure(&dma, 0, &c, pio_dma_addr_mem(dst), msg_addr, 9, true);
     tick_all(12);
-    TEST_ASSERT_EQUAL_HEX32(0x6F91U, pio_dma_sniffer_get_data_accumulator(&dma));
+    TEST_ASSERT_EQUAL_HEX32(0x89F6U, pio_dma_sniffer_get_data_accumulator(&dma));
+    pio_dma_sniffer_set_output_reverse_enabled(&dma, true);
+    TEST_ASSERT_EQUAL_HEX32(0x6F910000U, pio_dma_sniffer_get_data_accumulator(&dma));
 }
 
 /* 16-bit (halfword) byte swap: bswap on a DMA_SIZE_16 element swaps the two bytes
@@ -532,7 +538,19 @@ static void test_bswap_then_sniff_taps_swapped_stream(void)
     pio_dma_channel_configure(&dma, 0, &c, pio_dma_addr_mem(&dst), pio_dma_addr_mem(&src), 1, true);
     (void)pio_dma_tick(&dma);
     TEST_ASSERT_EQUAL_HEX32(0x44332211U, dst); /* byte-swapped in the write */
+    TEST_ASSERT_EQUAL_HEX32(0x7446B011U, pio_dma_sniffer_get_data_accumulator(&dma));
+    pio_dma_sniffer_set_output_reverse_enabled(&dma, true);
     TEST_ASSERT_EQUAL_HEX32(0x880D622EU, pio_dma_sniffer_get_data_accumulator(&dma));
+
+    /* A second swap cancels the first for the sniffer only. */
+    pio_dma_sniffer_set_byte_swap_enabled(&dma, true);
+    pio_dma_sniffer_set_data_accumulator(&dma, UINT32_MAX);
+    pio_dma_channel_configure(&dma, 0, &c, pio_dma_addr_mem(&dst), pio_dma_addr_mem(&src), 1, true);
+    TEST_ASSERT_TRUE(pio_dma_tick(&dma));
+    TEST_ASSERT_EQUAL_HEX32(0x44332211U, dst);
+    TEST_ASSERT_EQUAL_HEX32(0x21E2D292U, pio_dma_sniffer_get_data_accumulator(&dma));
+    pio_dma_sniffer_disable(&dma);
+    TEST_ASSERT_EQUAL_HEX32(0x494B4784U, pio_dma_sniffer_get_data_accumulator(&dma));
 }
 
 static void test_sniffer_sum_and_parity(void)
@@ -553,8 +571,11 @@ static void test_sniffer_sum_and_parity(void)
     pio_dma_sniffer_set_data_accumulator(&dma, 0);
     pio_dma_channel_configure(&dma, 0, &c, pio_dma_addr_mem(dst), pio_dma_addr_mem(src), 3, true);
     tick_all(5);
-    TEST_ASSERT_EQUAL_HEX32(1U ^ 2U ^ 3U,
-                            pio_dma_sniffer_get_data_accumulator(&dma)); /* lane XOR */
+    TEST_ASSERT_EQUAL_HEX32(0U, pio_dma_sniffer_get_data_accumulator(&dma));
+    uint32_t odd = 0x80000003U;
+    pio_dma_channel_configure(&dma, 0, &c, pio_dma_addr_mem(dst), pio_dma_addr_mem(&odd), 1, true);
+    tick_all(1);
+    TEST_ASSERT_EQUAL_HEX32(1U, pio_dma_sniffer_get_data_accumulator(&dma));
 }
 
 /* SUM/EVEN must honour the transfer width like the CRC modes. A FIFO source
@@ -671,9 +692,9 @@ static void test_one_transfer_per_tick_and_priority(void)
     for (int i = 0; i < 3; i++) {
         (void)pio_dma_tick(&dma);
     }
-    /* 4 ticks: the high-priority channel is done; ch0 hasn't moved. */
-    TEST_ASSERT_FALSE(pio_dma_channel_is_busy(&dma, 1));
-    TEST_ASSERT_EQUAL_UINT32(4U, pio_dma_channel_get_trans_count(&dma, 0));
+    /* One high-priority and one normal channel get one slot each per round. */
+    TEST_ASSERT_EQUAL_UINT32(2U, pio_dma_channel_get_trans_count(&dma, 1));
+    TEST_ASSERT_EQUAL_UINT32(2U, pio_dma_channel_get_trans_count(&dma, 0));
     for (int i = 0; i < 4; i++) {
         (void)pio_dma_tick(&dma);
     }
@@ -781,7 +802,7 @@ static void test_chip_loopback_dma_pin_dma(void)
 
     pio_chip_run(&chip, 40);
     TEST_ASSERT_FALSE(pio_dma_channel_is_busy(&chip.dma, 1));
-    TEST_ASSERT_EQUAL_HEX32(0x1U, word_out & 0x1U);
+    TEST_ASSERT_EQUAL_HEX32(0x80000000U, word_out); /* default right shift */
     /* 40 chip ticks at the boot-default clk_sys have a defined duration. */
 #if PIO_SIM_PIO_VERSION >= 1
     TEST_ASSERT_EQUAL_UINT64(267ULL, pio_chip_ticks_to_ns(&chip, 40)); /* 150 MHz */
@@ -820,9 +841,202 @@ static void test_null_block_slot_no_crash(void)
     TEST_ASSERT_TRUE(pio_dma_channel_is_busy(&d, 0));
 }
 
+/* CTRL_TRIG.HIGH_PRIORITY: both high channels run before a single normal
+ * slot. The normal slots rotate, including across rounds without a wait. */
+static void test_mixed_priority_rounds(void)
+{
+    static uint32_t src = 11;
+    uint32_t dst[4] = {0};
+    for (uint8_t ch = 0; ch < 4; ch++) {
+        dma_channel_config c = pio_dma_channel_get_default_config(ch);
+        channel_config_set_read_increment(&c, false);
+        channel_config_set_high_priority(&c, (ch & 1U) != 0U);
+        pio_dma_channel_configure(&dma, ch, &c, pio_dma_addr_mem(&dst[ch]), pio_dma_addr_mem(&src),
+                                  8, true);
+    }
+    const uint8_t order[] = {1, 3, 0, 1, 3, 2, 1, 3, 0, 1, 3, 2};
+    uint32_t left[] = {8, 8, 8, 8};
+    for (unsigned t = 0; t < sizeof(order); t++) {
+        TEST_ASSERT_TRUE(pio_dma_tick(&dma));
+        left[order[t]]--;
+        for (uint8_t ch = 0; ch < 4; ch++) {
+            TEST_ASSERT_EQUAL_UINT32(left[ch], pio_dma_channel_get_trans_count(&dma, ch));
+        }
+    }
+}
+
+static void test_trigger_while_busy_or_disabled_is_ignored(void)
+{
+    uint32_t src[] = {1, 2};
+    uint32_t dst = 0;
+    dma_channel_config c = pio_dma_channel_get_default_config(0);
+    pio_dma_channel_configure(&dma, 0, &c, pio_dma_addr_mem(&dst), pio_dma_addr_mem(src), 2, false);
+    pio_dma_channel_set_enabled(&dma, 0, false);
+    pio_dma_start_channel_mask(&dma, 1);
+    TEST_ASSERT_FALSE(pio_dma_channel_is_busy(&dma, 0));
+    pio_dma_channel_set_enabled(&dma, 0, true);
+    pio_dma_start_channel_mask(&dma, 1);
+    TEST_ASSERT_TRUE(pio_dma_tick(&dma));
+    pio_dma_start_channel_mask(&dma, 1);
+    TEST_ASSERT_TRUE(pio_dma_tick(&dma));
+    TEST_ASSERT_FALSE(pio_dma_channel_is_busy(&dma, 0));
+    TEST_ASSERT_EQUAL_UINT32(2, dst);
+}
+
+#if PIO_SIM_HAS_DMA_MODES
+/* RP2350 12.6.2.2.1: mode 1 reloads the count, without rewinding cursors. */
+static void test_self_trigger_keeps_position_and_chains(void)
+{
+    uint32_t src[] = {11, 12, 13, 14};
+    uint32_t dst[4] = {0};
+    uint32_t chain_word = 0;
+    dma_channel_config c = pio_dma_channel_get_default_config(1);
+    channel_config_set_read_increment(&c, false);
+    pio_dma_channel_configure(&dma, 1, &c, pio_dma_addr_mem(&chain_word), pio_dma_addr_mem(src), 1,
+                              false);
+    c = pio_dma_channel_get_default_config(0);
+    channel_config_set_write_increment(&c, true);
+    channel_config_set_chain_to(&c, 1);
+    uint32_t count = dma_encode_transfer_count_with_self_trigger(2);
+    TEST_ASSERT_EQUAL_HEX32(0x10000002U, count);
+    pio_dma_channel_configure(&dma, 0, &c, pio_dma_addr_mem(dst), pio_dma_addr_mem(src), count,
+                              true);
+    tick_all(2);
+    TEST_ASSERT_TRUE(pio_dma_channel_is_busy(&dma, 0));
+    TEST_ASSERT_TRUE(pio_dma_channel_is_busy(&dma, 1));
+    TEST_ASSERT_EQUAL_UINT32(2, pio_dma_channel_get_trans_count(&dma, 0));
+    TEST_ASSERT_EQUAL_UINT32(1, pio_dma_get_intr(&dma));
+    pio_dma_irqn_acknowledge_channel(&dma, 0, 0);
+    tick_all(3);
+    TEST_ASSERT_EQUAL_UINT32_ARRAY(src, dst, 4);
+    TEST_ASSERT_EQUAL_UINT32(11, chain_word);
+    TEST_ASSERT_EQUAL_UINT32(3, pio_dma_get_intr(&dma));
+    pio_dma_channel_abort(&dma, 0);
+    TEST_ASSERT_FALSE(pio_dma_channel_is_busy(&dma, 0));
+}
+
+static void test_endless_ring_stops_only_on_abort(void)
+{
+    _Alignas(8) uint32_t src[] = {17, 23};
+    uint32_t dst = 0;
+    dma_channel_config c = pio_dma_channel_get_default_config(0);
+    channel_config_set_ring(&c, false, 3);
+    pio_dma_channel_configure(&dma, 0, &c, pio_dma_addr_mem(&dst), pio_dma_addr_mem(src),
+                              dma_encode_endless_transfer_count(), true);
+    for (unsigned i = 0; i < 65; i++) {
+        TEST_ASSERT_TRUE(pio_dma_tick(&dma));
+        TEST_ASSERT_EQUAL_UINT32(src[i % 2U], dst);
+    }
+    TEST_ASSERT_EQUAL_HEX32(0x0FFFFFFFU, pio_dma_channel_get_trans_count(&dma, 0));
+    TEST_ASSERT_EQUAL_UINT32(0, pio_dma_get_intr(&dma));
+    pio_dma_channel_abort(&dma, 0);
+    TEST_ASSERT_FALSE(pio_dma_tick(&dma));
+    pio_dma_channel_configure(&dma, 0, &c, pio_dma_addr_mem(&dst), pio_dma_addr_mem(src),
+                              0xF0000000U, true);
+    TEST_ASSERT_FALSE(pio_dma_channel_is_busy(&dma, 0));
+}
+
+static void test_reverse_and_double_increment(void)
+{
+    _Alignas(4) uint8_t src[] = {1, 2, 3, 4};
+    uint8_t dst[8] = {0};
+    dma_channel_config c = pio_dma_channel_get_default_config(0);
+    channel_config_set_transfer_data_size(&c, DMA_SIZE_8);
+    channel_config_set_read_address_update_type(&c, DMA_ADDRESS_UPDATE_DECREMENT);
+    channel_config_set_write_address_update_type(&c, DMA_ADDRESS_UPDATE_INCREMENT_BY_TWO);
+    channel_config_set_ring(&c, false, 2);
+    pio_dma_channel_configure(&dma, 0, &c, pio_dma_addr_mem(dst), pio_dma_addr_mem(src), 4, true);
+    tick_all(4);
+    const uint8_t expected[] = {1, 0, 4, 0, 3, 0, 2, 0};
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, dst, 8);
+    channel_config_set_read_address_update_type(&c, DMA_ADDRESS_UPDATE_INCREMENT_BY_TWO);
+    channel_config_set_write_address_update_type(&c, DMA_ADDRESS_UPDATE_DECREMENT);
+    channel_config_set_ring(&c, false, 0);
+    pio_dma_channel_configure(&dma, 0, &c, pio_dma_addr_mem(&src[3]), pio_dma_addr_mem(dst), 4,
+                              true);
+    tick_all(4);
+    const uint8_t reversed[] = {2, 3, 4, 1};
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(reversed, src, 4);
+}
+
+#else
+static void test_rp2040_has_32_bit_count(void)
+{
+    TEST_ASSERT_EQUAL_HEX32(UINT32_MAX, dma_encode_transfer_count(UINT32_MAX));
+}
+#endif
+
+static void test_checked_dma_rejects_invalid_endpoints_and_reconfiguration(void)
+{
+    uint32_t src = 42;
+    uint32_t dst = 0;
+    pio_dma_addr_t r = pio_dma_addr_mem(&src);
+    pio_dma_addr_t w = pio_dma_addr_mem(&dst);
+    pio_dma_addr_t bad = pio_dma_addr_rxf(UINT8_MAX, 0);
+    dma_channel_config c = pio_dma_channel_get_default_config(0);
+    TEST_ASSERT_FALSE(pio_dma_channel_try_configure(&dma, 0, &c, w, bad, 1, true));
+    TEST_ASSERT_FALSE(
+        pio_dma_channel_try_configure(&dma, 0, &c, pio_dma_addr_rxf(0, 0), r, 1, true));
+    TEST_ASSERT_FALSE(
+        pio_dma_channel_try_configure(&dma, 0, &c, w, pio_dma_addr_mem(NULL), 1, true));
+    TEST_ASSERT_FALSE(pio_dma_channel_try_configure(&dma, UINT8_MAX, &c, w, r, 1, true));
+    pio_dma_channel_configure(&dma, 0, &c, w, bad, 1, true);
+    TEST_ASSERT_FALSE(pio_dma_tick(&dma));
+    pio_dma_channel_abort(&dma, 0);
+    channel_config_set_dreq(&c, 48);
+    TEST_ASSERT_FALSE(pio_dma_channel_try_configure(&dma, 0, &c, w, r, 1, true));
+    channel_config_set_dreq(&c, PIO_DMA_TREQ_FORCE);
+#if PIO_SIM_HAS_DMA_MODES
+    TEST_ASSERT_FALSE(pio_dma_channel_try_configure(&dma, 0, &c, w, r, 0x20000001, true));
+#endif
+    TEST_ASSERT_TRUE(pio_dma_channel_try_configure(&dma, 0, &c, w, r, 1, true));
+    TEST_ASSERT_FALSE(pio_dma_channel_try_configure(&dma, 0, &c, r, w, 1, true));
+    TEST_ASSERT_TRUE(pio_dma_tick(&dma));
+    TEST_ASSERT_EQUAL_UINT32(42, dst);
+}
+
+static void test_rxf_lane_selects_shifted_data(void)
+{
+    uint32_t word = 0xAB452389U;
+    uint8_t bytes[4] = {0};
+    dma_channel_config c = pio_dma_channel_get_default_config(0);
+    channel_config_set_read_increment(&c, false);
+    channel_config_set_transfer_data_size(&c, DMA_SIZE_8);
+    pio_dma_addr_t src = pio_dma_addr_rxf_offset(0, 0, 3);
+    pio_dma_addr_t dst = pio_dma_addr_mem(bytes);
+    TEST_ASSERT_TRUE(pio_sim_sm_put(&pio, 0, word));
+    pio_sim_sm_exec(&pio, 0, pio_sim_encode_pull(false, true));
+    for (unsigned i = 0; i < 2; i++) {
+        pio_sim_sm_exec(&pio, 0, pio_sim_encode_mov(PIO_MOV_DST_ISR, PIO_MOV_NONE, PIO_SRC_OSR));
+        pio_sim_sm_exec(&pio, 0, pio_sim_encode_push(false, true));
+    }
+    TEST_ASSERT_TRUE(pio_dma_channel_try_configure(&dma, 0, &c, dst, src, 1, true));
+    TEST_ASSERT_TRUE(pio_dma_tick(&dma));
+    TEST_ASSERT_EQUAL_HEX8(0xABU, bytes[0]);
+    channel_config_set_transfer_data_size(&c, DMA_SIZE_16);
+    TEST_ASSERT_FALSE(pio_dma_channel_try_configure(&dma, 0, &c, dst, src, 1, true));
+    src = pio_dma_addr_rxf_offset(0, 0, 2);
+    TEST_ASSERT_TRUE(pio_dma_channel_try_configure(&dma, 0, &c, dst, src, 1, true));
+    TEST_ASSERT_TRUE(pio_dma_tick(&dma));
+    TEST_ASSERT_EQUAL_HEX8(0x45U, bytes[0]);
+    TEST_ASSERT_EQUAL_HEX8(0xABU, bytes[1]);
+    TEST_ASSERT_TRUE(pio_sim_sm_is_rx_fifo_empty(&pio, 0));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_rxf_lane_selects_shifted_data);
+    RUN_TEST(test_checked_dma_rejects_invalid_endpoints_and_reconfiguration);
+    RUN_TEST(test_mixed_priority_rounds);
+    RUN_TEST(test_trigger_while_busy_or_disabled_is_ignored);
+#if PIO_SIM_HAS_DMA_MODES
+    RUN_TEST(test_self_trigger_keeps_position_and_chains);
+    RUN_TEST(test_endless_ring_stops_only_on_abort);
+    RUN_TEST(test_reverse_and_double_increment);
+#else
+    RUN_TEST(test_rp2040_has_32_bit_count);
+#endif
     RUN_TEST(test_ring_size_out_of_range_no_ub);
     RUN_TEST(test_null_block_slot_no_crash);
     RUN_TEST(test_dreq_paced_echo_roundtrip);

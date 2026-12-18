@@ -1,12 +1,4 @@
-/*
- * SPDX-License-Identifier: MIT
- * pio_gpio.c: PADS_BANK0 pad registers and IO_BANK0 function mux config.
- *
- * All state lives in the block's pio_pads_t (shared across a group); this
- * file holds only the register-style setters and getters. Resolution happens
- * in pio_sim.c (pads_live / pio_pads_resolve), which reads these fields.
- */
-
+/* SPDX-License-Identifier: MIT */
 #include "pio_gpio.h"
 
 #include "pio_sim_internal.h"
@@ -18,9 +10,12 @@
 #define PAD_CFG_SLEWFAST 0x4U
 #define PAD_CFG_SCHMITT 0x8U
 
-static uint64_t pin_bit(uint8_t pin) { return (uint64_t)1U << ((uint32_t)pin % PIO_SIM_NUM_PINS); }
+static uint64_t pin_bit(uint8_t pin)
+{
+    return (uint64_t)1U << pio_checked_index(pin, PIO_SIM_NUM_PINS);
+}
 
-static uint8_t pin_idx(uint8_t pin) { return (uint8_t)(pin % PIO_SIM_NUM_PINS); }
+static uint8_t pin_idx(uint8_t pin) { return pio_checked_index(pin, PIO_SIM_NUM_PINS); }
 
 static void mask_set(uint64_t *m, uint64_t bit, bool on)
 {
@@ -39,13 +34,12 @@ void pio_pads_apply_funcsel(pio_pads_t *p)
         p->pio_func_mask[o] = 0;
     }
     p->periph_sel_mask = 0;
+    p->legacy_mask = 0;
     for (uint8_t i = 0; i < PIO_SIM_NUM_PINS; i++) {
         uint64_t bit = (uint64_t)1U << i;
         uint8_t f = p->funcsel[i];
         if (f == (uint8_t)PIO_GPIO_FUNC_LEGACY_ANY_PIO) {
-            for (uint8_t o = 0; o < PIO_SIM_NUM_PIO; o++) {
-                p->pio_func_mask[o] |= bit;
-            }
+            p->legacy_mask |= bit;
         } else if ((f >= (uint8_t)PIO_GPIO_FUNC_PIO0) &&
                    (f < (uint8_t)PIO_GPIO_FUNC_PIO0 + PIO_SIM_NUM_PIO)) {
             p->pio_func_mask[f - (uint8_t)PIO_GPIO_FUNC_PIO0] |= bit;
@@ -55,14 +49,29 @@ void pio_pads_apply_funcsel(pio_pads_t *p)
             /* FUNC_NULL: nothing drives the pad through the mux. */
         }
     }
-    /* The caches above only say who may drive each pad. pio_pads_chip_drive
-     * reads pin_dirs for who currently does, and only pio_pads_resolve rebuilds
-     * pin_dirs. Resolving here instead of leaving it to the caller is what makes
-     * the mux combinational, as it is on silicon (FUNCSEL encoding: RP2040
-     * datasheet Table 289, RP2350 Table 9-1). Selecting another function stops
-     * the PIO's output reaching the pad at once, not at the next pin write or
-     * tick. */
     pio_pads_resolve(p);
+}
+
+bool pio_sim_gpio_init(pio_sim_t *pio, uint8_t pin)
+{
+    if (pio == NULL || pin >= PIO_SIM_NUM_PINS) {
+        return false;
+    }
+    for (uint8_t i = 0; i < pio->pads->owner_count; i++) {
+        if (pio->pads->owners[i] == pio) {
+            pio_sim_pad_set_input_enable(pio, pin, true);
+            pio_sim_pad_set_output_disable(pio, pin, false);
+            pio_sim_gpio_set_outover(pio, pin, PIO_GPIO_OVERRIDE_NORMAL);
+            pio_sim_gpio_set_oeover(pio, pin, PIO_GPIO_OVERRIDE_NORMAL);
+            pio_sim_gpio_set_inover(pio, pin, PIO_GPIO_OVERRIDE_NORMAL);
+            pio_sim_gpio_set_function(pio, pin, (pio_gpio_func_t)(PIO_GPIO_FUNC_PIO0 + i));
+#if PIO_SIM_HAS_PAD_ISO
+            pio_sim_pad_set_iso(pio, pin, false);
+#endif
+            return true;
+        }
+    }
+    return false;
 }
 
 void pio_sim_gpio_set_function(pio_sim_t *pio, uint8_t pin, pio_gpio_func_t f)
@@ -181,8 +190,13 @@ bool pio_sim_pad_get_output_disable(const pio_sim_t *pio, uint8_t pin)
 
 void pio_sim_pad_set_pulls(pio_sim_t *pio, uint8_t pin, bool up, bool down)
 {
-    mask_set(&pio->pads->pad_pue, pin_bit(pin), up);
-    mask_set(&pio->pads->pad_pde, pin_bit(pin), down);
+    pio_pads_t *p = pio->pads;
+    uint64_t bit = pin_bit(pin);
+    if (up && down) {
+        mask_set(&p->keep_state, bit, (pio_pads_live(p) & bit) != 0U);
+    }
+    mask_set(&p->pad_pue, bit, up);
+    mask_set(&p->pad_pde, bit, down);
 }
 
 void pio_sim_pad_get_pulls(const pio_sim_t *pio, uint8_t pin, bool *up, bool *down)
@@ -241,6 +255,16 @@ void pio_sim_pad_set_iso(pio_sim_t *pio, uint8_t pin, bool iso)
         pio_pads_chip_drive(p, &oe, &lvl);
         mask_set(&p->iso_oe, bit, (oe & bit) != 0U);
         mask_set(&p->iso_levels, bit, (lvl & bit) != 0U);
+        mask_set(&p->iso_ie, bit, (p->pad_ie & bit) != 0U);
+        /* An isolated bus keeper holds a fixed pull selection (RP2350 §9.6.1). */
+        bool up = (p->pad_pue & bit) != 0U;
+        bool down = (p->pad_pde & bit) != 0U;
+        if (up && down) {
+            up = (pio_pads_live(p) & bit) != 0U;
+            down = !up;
+        }
+        mask_set(&p->iso_pue, bit, up);
+        mask_set(&p->iso_pde, bit, down);
     }
     mask_set(&p->pad_iso, bit, iso);
 }
@@ -254,7 +278,7 @@ bool pio_sim_pad_get_iso(const pio_sim_t *pio, uint8_t pin)
 void pio_sim_pads_reset_hw(pio_sim_t *pio)
 {
     pio_pads_t *p = pio->pads;
-    p->pad_ie = ~(uint64_t)0;
+    p->pad_ie = PIO_SIM_HAS_PAD_ISO ? 0 : UINT64_MAX;
     p->pad_od = 0;
     p->pad_pue = 0;
     p->pad_pde = ~(uint64_t)0; /* datasheet reset: pull-down enabled */
@@ -266,6 +290,9 @@ void pio_sim_pads_reset_hw(pio_sim_t *pio)
     /* Datasheet reset holds pads isolated until software releases them; the
      * latched drive is hi-Z. */
     p->pad_iso = ~(uint64_t)0;
+    p->iso_ie = p->pad_ie;
+    p->iso_pue = p->pad_pue;
+    p->iso_pde = p->pad_pde;
     p->iso_oe = 0;
     p->iso_levels = 0;
 #endif

@@ -1,78 +1,36 @@
-/* fuzz_pio_dma.c: libFuzzer entry point for the DMA transfer engine.
- *
- * The DMA model moves bytes between raw host addresses, applies bswap, feeds the
- * sniffer (CRC/sum), advances addresses (linear or ring-wrapped), chains, and
- * paces off DREQs, all driven by fuzzer bytes here, under ASan/UBSan. It asserts
- * nothing; only a crash/UB is a bug.
- *
- * Soundness: unlike the rest of the library the DMA does NOT bounds-check the mem
- * addresses or trans_count; it writes where told, like silicon. So the harness
- * keeps every transfer inside its own buffers: each MEM endpoint points at the
- * base of a dedicated 64 KB buffer and trans_count is clamped so the touched span
- * (and any ring window, capped below) stays in bounds. An ASan report is then a real
- * library bug, not a harness overrun. pio_dma_tick moves at most one element, so
- * a hard tick cap bounds runtime even under a chain loop.
- *
- * Build with clang: -fsanitize=fuzzer,address,undefined (see PIO_SIM_BUILD_FUZZERS).
- */
-
+/* SPDX-License-Identifier: MIT */
+/* Exercise up to two DMA channels with one shared sniffer and PIO block. */
+#include "fuzz_input.h"
 #include "pio_dma.h"
 #include "pio_sim.h"
 
-#include <stdint.h>
-#include <string.h>
+#define FUZZ_DMA_BUF 65536U
+#define FUZZ_DMA_MAX_TC 1024U
+#define FUZZ_DMA_TICKS 4096U
 
-#define FUZZ_DMA_BUF 65536U   /* per-endpoint buffer (ASan-tracked) */
-#define FUZZ_DMA_MAX_TC 1024U /* trans_count cap: span <= 1024*4 = 4 KB << 64 KB */
-#define FUZZ_DMA_TICKS 4096U  /* hard cap on transfers moved */
-
-/* Non-contiguous enum: mask a fuzzed byte to a valid sniffer mode (a raw cast
- * would be a UBSan enum-load abort under -fno-sanitize-recover). */
 static const pio_dma_sniff_calc_t SNIFF_MODES[6] = {PIO_DMA_SNIFF_CRC32, PIO_DMA_SNIFF_CRC32R,
                                                     PIO_DMA_SNIFF_CRC16, PIO_DMA_SNIFF_CRC16R,
                                                     PIO_DMA_SNIFF_EVEN,  PIO_DMA_SNIFF_SUM};
 
-typedef struct {
-    const uint8_t *p;
-    size_t n;
-    size_t i;
-} fdp_t;
-static uint8_t rd8(fdp_t *f) { return (f->i < f->n) ? f->p[f->i++] : 0U; }
-static uint16_t rd16(fdp_t *f)
-{
-    uint16_t lo = rd8(f);
-    uint16_t hi = rd8(f);
-    return (uint16_t)(lo | (uint16_t)(hi << 8U));
-}
-static uint32_t rd32(fdp_t *f)
-{
-    uint32_t lo = rd16(f);
-    uint32_t hi = rd16(f);
-    return lo | (hi << 16U);
-}
-
-/* Dedicated in-bounds buffers for MEM endpoints (static → ASan instruments the
- * redzones, so a library OOB is still caught). Aligned to the max ring window we
- * allow (FUZZ_DMA_RING_MAX bits): DMA ring-wrap rounds the *absolute* address
- * down to a 2^ring_size boundary, so an unaligned buffer would let the window
- * start below it. With the base at a 2^N-aligned offset 0 and ring_size <= N, the
- * whole window stays inside the buffer. */
+/* Start in the middle. Up to 4096 double-word steps fit in either direction.
+ * Align the arrays so even the largest ring stays within its backing array. */
+_Static_assert(FUZZ_DMA_TICKS * 8U <= FUZZ_DMA_BUF / 2U, "DMA span exceeds buffer");
 #define FUZZ_DMA_RING_MAX 12U /* window <= 4096 bytes */
 _Alignas(1U << FUZZ_DMA_RING_MAX) static uint8_t g_rbuf[FUZZ_DMA_BUF];
 _Alignas(1U << FUZZ_DMA_RING_MAX) static uint8_t g_wbuf[FUZZ_DMA_BUF];
 
 /* Pick a DMA endpoint from a fuzzed selector: MEM (bounded buffer base), or a
  * PIO TX/RX FIFO on the one attached block. */
-static pio_dma_addr_t pick_endpoint(uint8_t sel, uint8_t *membuf)
+static pio_dma_addr_t pick_endpoint(uint8_t sel, uint8_t *membuf, uint8_t lane)
 {
     switch (sel % 3U) {
     case 1:
         return pio_dma_addr_txf(0U, (uint8_t)((sel >> 2U) & 3U));
     case 2:
-        return pio_dma_addr_rxf(0U, (uint8_t)((sel >> 2U) & 3U));
+        return pio_dma_addr_rxf_offset(0U, (uint8_t)((sel >> 2U) & 3U), lane);
     case 0:
     default:
-        return pio_dma_addr_mem(membuf); /* base of a 64 KB buffer */
+        return pio_dma_addr_mem(membuf + (FUZZ_DMA_BUF / 2U));
     }
 }
 
@@ -96,12 +54,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     fdp_t f = {data, size, 0U};
 
-    /* One PIO block so TXF/RXF endpoints + PIO DREQs are reachable; SM0 gets a
-     * default config so its FIFOs have capacity. */
     pio_sim_t sim;
     pio_sim_init(&sim);
-    pio_sm_config smc = pio_get_default_sm_config();
-    pio_sim_sm_init(&sim, 0U, 0U, &smc);
     pio_sim_t *pios[1] = {&sim};
 
     pio_dma_t dma;
@@ -118,8 +72,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         uint8_t flags = rd8(&f);
         channel_config_set_read_increment(&c, (flags & 0x01U) != 0U);
         channel_config_set_write_increment(&c, (flags & 0x02U) != 0U);
-        /* Clamp ring size to the window our buffers are aligned for (the lib
-         * caps at 15, but our buffers only guarantee 2^FUZZ_DMA_RING_MAX). */
+        channel_config_set_high_priority(&c, (flags & 0x40U) != 0U);
+#if PIO_SIM_HAS_DMA_MODES
+        if ((flags & 0x80U) != 0U) {
+            channel_config_set_read_address_update_type(
+                &c, (dma_address_update_type_t)((flags & 1U) + 2U));
+            channel_config_set_write_address_update_type(
+                &c, (dma_address_update_type_t)(((flags >> 1U) & 1U) + 2U));
+        }
+#endif
         channel_config_set_ring(&c, (flags & 0x04U) != 0U,
                                 (uint8_t)(rd8(&f) % (FUZZ_DMA_RING_MAX + 1U)));
         channel_config_set_bswap(&c, (flags & 0x08U) != 0U);
@@ -132,23 +93,37 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         }
 
         uint8_t kinds = rd8(&f);
-        pio_dma_addr_t rd = pick_endpoint((uint8_t)(kinds & 0x0FU), g_rbuf);
-        pio_dma_addr_t wr = pick_endpoint((uint8_t)((kinds >> 4U) & 0x0FU), g_wbuf);
-        uint32_t tc = 1U + (rd16(&f) % FUZZ_DMA_MAX_TC); /* span <= 4 KB, in-bounds */
-        pio_dma_channel_configure(&dma, ch, &c, wr, rd, tc, (flags & 0x20U) != 0U);
+        uint8_t lane = (uint8_t)((szb >> 2U) & 3U);
+        pio_dma_addr_t rd = pick_endpoint((uint8_t)(kinds & 0x0FU), g_rbuf, lane);
+        pio_dma_addr_t wr = pick_endpoint((uint8_t)(kinds >> 4U), g_wbuf, 0);
+        uint32_t tc = 1U + (rd16(&f) % FUZZ_DMA_MAX_TC);
+#if PIO_SIM_HAS_DMA_MODES
+        if ((szb & 0x80U) != 0U) {
+            tc = (szb & 0x40U) != 0U ? dma_encode_endless_transfer_count()
+                                     : dma_encode_transfer_count_with_self_trigger(tc);
+        }
+#endif
+        bool trigger = (flags & 0x20U) != 0U;
+        if ((szb & 0x10U) != 0U) {
+            (void)pio_dma_channel_try_configure(&dma, ch, &c, wr, rd, tc, trigger);
+        } else {
+            pio_dma_channel_configure(&dma, ch, &c, wr, rd, tc, trigger);
+        }
     }
 
     if (sniff_any) {
-        pio_dma_sniffer_enable(&dma, sniff_ch, SNIFF_MODES[rd8(&f) % 6U], (rd8(&f) & 1U) != 0U);
+        pio_dma_sniff_calc_t mode = SNIFF_MODES[rd8(&f) % 6U];
+        pio_dma_sniffer_enable(&dma, sniff_ch, mode, (rd8(&f) & 1U) != 0U);
         pio_dma_sniffer_set_data_accumulator(&dma, rd32(&f));
+        pio_dma_sniffer_set_byte_swap_enabled(&dma, (rd8(&f) & 1U) != 0U);
     }
 
-    /* Bounded stimulus loop: tick the DMA, and occasionally feed/drain FIFOs,
-     * repace timers, (re)start/abort channels, and reseed the sniffer. */
+    /* Interleave transfers with FIFO traffic, timer changes, starts and aborts. */
     uint32_t ticks = 0U;
     uint8_t nact = rd8(&f);
     for (uint8_t a = 0; a < nact; a++) {
         uint8_t ab = rd8(&f);
+        uint8_t sm = (uint8_t)((ab >> 4U) & 3U);
         switch (ab & 0x07U) {
         case 0:
         case 1:
@@ -160,17 +135,28 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             }
             break;
         case 4:
-            (void)pio_sim_sm_put(&sim, (uint8_t)((ab >> 4U) & 3U), rd32(&f));
+            (void)pio_sim_sm_put(&sim, sm, rd32(&f));
+            if ((ab & 0x80U) != 0U) {
+                pio_sim_sm_exec(&sim, sm, pio_sim_encode_pull(false, false));
+                pio_sim_sm_exec(&sim, sm,
+                                pio_sim_encode_mov(PIO_MOV_DST_ISR, PIO_MOV_NONE, PIO_SRC_OSR));
+                pio_sim_sm_exec(&sim, sm, pio_sim_encode_push(false, false));
+            }
             break;
         case 5: {
-            uint32_t w = 0U;
-            (void)pio_sim_sm_get(&sim, (uint8_t)((ab >> 4U) & 3U), &w);
-            (void)w;
+            uint32_t w;
+            if ((ab & 0x80U) != 0U) {
+                pio_sim_sm_exec(&sim, sm, pio_sim_encode_pull(false, false));
+            } else {
+                (void)pio_sim_sm_get(&sim, sm, &w);
+            }
             break;
         }
-        case 6:
-            pio_dma_timer_set_fraction(&dma, (uint8_t)((ab >> 4U) & 3U), rd16(&f), rd16(&f));
+        case 6: {
+            uint16_t num = rd16(&f);
+            pio_dma_timer_set_fraction(&dma, (uint8_t)((ab >> 4U) & 3U), num, rd16(&f));
             break;
+        }
         case 7:
         default:
             if ((ab & 0x80U) != 0U) {
