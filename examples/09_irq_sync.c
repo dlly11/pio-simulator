@@ -5,11 +5,7 @@ static int install(pio_sim_t *pio, uint8_t sm, const char *source)
 {
     pio_program_t program;
     CHECK(pio_asm_assemble(source, NULL, &program));
-    int offset = pio_sim_add_program(pio, &program);
-    CHECK(offset >= 0);
-    pio_sm_config c;
-    CHECK(pio_asm_get_program_config(&program, (uint8_t)offset, &c));
-    CHECK(pio_sim_sm_try_init(pio, sm, (uint8_t)offset, &c));
+    CHECK(pio_sim_add_program_and_init_sm(pio, sm, &program) >= 0);
     return 0;
 }
 

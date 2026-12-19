@@ -13,6 +13,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /** GPIO function selection. PIO functions map to the corresponding owner
  * slot. Use pio_sim_gpio_set_periph_output for other peripherals. */
 typedef enum {
@@ -126,5 +130,9 @@ bool pio_sim_pad_get_iso(const pio_sim_t *pio, uint8_t pin);
  * Both targets enable pull-downs and Schmitt triggers at 4 mA drive.
  * RP2040 enables input. RP2350 disables input and isolates the pads. */
 void pio_sim_pads_reset_hw(pio_sim_t *pio);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* PIO_GPIO_H */

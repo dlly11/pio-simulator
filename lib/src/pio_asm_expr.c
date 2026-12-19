@@ -6,55 +6,57 @@
 #include <stdio.h>
 #include <string.h>
 
-bool pa_uint_literal(const char *s_in, uint32_t *out)
+/* Parse directly from the expression. Leading zeros do not consume bits. */
+static bool parse_digits(const char *s, size_t length, uint32_t *out)
 {
-    const char *s = s_in;
-    if ((s == NULL) || (*s == '\0')) {
+    const char *end = s + length;
+    uint32_t base = 10U;
+    if (length >= 2U && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        base = 16U;
+        s += 2;
+    } else if (length >= 2U && s[0] == '0' && (s[1] == 'b' || s[1] == 'B')) {
+        base = 2U;
+        s += 2;
+    }
+    if (s == end) {
         return false;
     }
-    if (pa_ieq(s, "one") || pa_ieq(s, "zero")) {
-        *out = pa_ieq(s, "one") ? 1U : 0U;
-        return true;
-    }
-    uint32_t v = 0;
-    int base = 10;
-    if ((s[0] == '0') && ((s[1] == 'x') || (s[1] == 'X'))) {
-        base = 16;
-        s = &s[2];
-        if (*s == '\0') {
-            return false;
-        }
-    } else if ((s[0] == '0') && ((s[1] == 'b') || (s[1] == 'B'))) {
-        base = 2;
-        s = &s[2];
-        if (*s == '\0') {
-            return false;
-        }
-    } else {
-        /* decimal */
-    }
-    for (; *s; s++) {
+    uint32_t value = 0;
+    for (; s != end; s++) {
         uint32_t digit;
-        if ((base == 2) && ((*s == '0') || (*s == '1'))) {
+        if (*s >= '0' && *s <= '9') {
             digit = (uint32_t)(*s - '0');
-        } else if ((base != 2) && (*s >= '0') && (*s <= '9')) {
-            digit = (uint32_t)(*s - '0');
-        } else if ((base == 16) && (*s >= 'a') && (*s <= 'f')) {
+        } else if (*s >= 'a' && *s <= 'f') {
             digit = (uint32_t)(*s - 'a') + 10U;
-        } else if ((base == 16) && (*s >= 'A') && (*s <= 'F')) {
+        } else if (*s >= 'A' && *s <= 'F') {
             digit = (uint32_t)(*s - 'A') + 10U;
         } else {
             return false;
         }
-        /* Reject literals that don't fit in 32 bits rather than silently wrapping
-         * into a bogus operand. */
-        if (v > ((UINT32_MAX - digit) / (uint32_t)base)) {
+        if (digit >= base || value > (UINT32_MAX - digit) / base) {
             return false;
         }
-        v = (v * (uint32_t)base) + digit;
+        value = (value * base) + digit;
     }
-    *out = v;
+    *out = value;
     return true;
+}
+
+static bool named_literal(const char *name, uint32_t *out)
+{
+    if (pa_ieq(name, "one")) {
+        *out = 1U;
+    } else if (pa_ieq(name, "zero")) {
+        *out = 0U;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool pa_uint_literal(const char *s, uint32_t *out)
+{
+    return s != NULL && (named_literal(s, out) || parse_digits(s, strlen(s), out));
 }
 
 int pa_find_label(const asm_ctx_t *ctx, const char *name)
@@ -67,64 +69,56 @@ int pa_find_label(const asm_ctx_t *ctx, const char *name)
     return -1;
 }
 
-/* True if `name` has been DECLARED as a define, resolved or not. Used for
- * duplicate/collision checks, and to route an identifier to define resolution. */
-bool pa_define_declared(const asm_ctx_t *ctx, const char *name)
+define_t *pa_find_define(asm_ctx_t *ctx, const char *name)
 {
     for (uint8_t i = 0; i < ctx->define_count; i++) {
         if (strcmp(ctx->defines[i].name, name) == 0) {
-            return true;
+            return &ctx->defines[i];
         }
     }
-    return false;
+    return NULL;
 }
 
-/* pioasm evaluates only referenced defines. Track the active chain for cycles. */
-static bool resolve_define_value(asm_ctx_t *ctx, const char *name, uint32_t *out)
+/* Resolve only referenced definitions. The active chain detects cycles. */
+static bool resolve_define(asm_ctx_t *ctx, define_t *d)
 {
-    for (uint8_t i = 0; i < ctx->define_count; i++) {
-        define_t *d = &ctx->defines[i];
-        if (strcmp(d->name, name) != 0) {
-            continue;
-        }
-        if (d->resolved) {
-            *out = d->value;
-            return true;
-        }
-        if (d->visiting) {
-            /* Re-entered while resolving: this define is in a reference cycle.
-             * Name it and pin the error here; first-error-wins keeps this over
-             * the enclosing frame's generic resolve failure as the stack unwinds. */
-            char msg[PIO_ASM_ERR_LEN];
-            (void)snprintf(msg, sizeof(msg), "circular .define reference: '%s'", d->name);
-            ctx->line_no = d->line;
-            pa_set_error(ctx, msg);
-            return false;
-        }
-        d->visiting = true;
-        bool ok = pa_resolve_uint(ctx, d->expr, &d->value);
-        d->visiting = false;
-        if (!ok) {
-            char msg[PIO_ASM_ERR_LEN];
-            (void)snprintf(msg, sizeof(msg), "unresolvable .define '%s' (undefined symbol)",
-                           d->name);
-            ctx->line_no = d->line;
-            pa_set_error(ctx, msg);
-            return false;
-        }
-        d->resolved = true;
-        *out = d->value;
+    if (d->resolved) {
         return true;
     }
-    return false;
+    if (d->visiting) {
+        char msg[PIO_ASM_ERR_LEN];
+        (void)snprintf(msg, sizeof(msg), "circular .define reference: '%s'", d->name);
+        ctx->line_no = d->line;
+        pa_set_error(ctx, msg);
+        return false;
+    }
+    d->visiting = true;
+    d->resolved = pa_parse_expression(ctx, d->expr, &d->value);
+    d->visiting = false;
+    if (!d->resolved) {
+        char msg[PIO_ASM_ERR_LEN];
+        (void)snprintf(msg, sizeof(msg), "unresolvable .define '%s'", d->name);
+        ctx->line_no = d->line;
+        pa_set_error(ctx, msg);
+    }
+    return d->resolved;
+}
+
+/* Keep 32-bit patterns through every operation, including cached definitions.
+ * Division interprets each operand as signed. Widen first so INT32_MIN / -1
+ * has a well-defined result before wrapping back to 32 bits. */
+static int64_t signed_operand(uint32_t bits)
+{
+    return bits <= INT32_MAX ? (int64_t)bits : (int64_t)bits - (INT64_C(1) << 32U);
 }
 
 /* pioasm precedence, tightest first: bitwise, product, additive (including
- * unary minus), shifts and bit reversal. Use unsigned arithmetic for wrap. */
+ * unary minus), shifts and bit reversal. */
 typedef struct {
     asm_ctx_t *ctx; /* non-const: an identifier may lazily resolve+memoise a define */
     const char *p;
     bool ok;
+    bool evaluate;
 } expr_t;
 
 #define EXPR_MAX_DEPTH 64U
@@ -147,24 +141,65 @@ static void expr_skip_ws(expr_t *e)
     }
 }
 
-static int64_t expr_reverse(expr_t *e); /* lowest-precedence entry, fwd decl */
-static int64_t expr_mul(expr_t *e);     /* unary-minus operand tier, fwd decl */
+static uint32_t expr_nested(expr_t *e);
+static uint32_t expr_mul(expr_t *e);
 
-static int64_t expr_primary(expr_t *e)
+static uint32_t expr_symbol(expr_t *e, const char *start, size_t length)
+{
+    char name[PIO_ASM_NAME_LEN];
+    if (length == 0U || length >= sizeof(name)) {
+        e->ok = false;
+        return 0;
+    }
+    (void)memcpy(name, start, length);
+    name[length] = '\0';
+    uint32_t literal;
+    if (named_literal(name, &literal)) {
+        return literal;
+    }
+    if (!e->evaluate) {
+        if (!pa_identifier(name)) {
+            e->ok = false;
+        }
+        return 0;
+    }
+    define_t *d = pa_find_define(e->ctx, name);
+    if (d != NULL) {
+        if (!resolve_define(e->ctx, d)) {
+            e->ok = false;
+            return 0;
+        }
+        return d->value;
+    }
+    int label = pa_find_label(e->ctx, name);
+    if (label >= 0) {
+        return (uint32_t)label;
+    }
+    e->ok = false;
+    return 0;
+}
+
+static uint32_t expr_primary(expr_t *e)
 {
     expr_skip_ws(e);
+    /* Bit reversal can start any operand and binds to the entire expression
+     * to its right, up to the closing parenthesis or end of input. */
+    if (e->p[0] == ':' && e->p[1] == ':') {
+        e->p += 2;
+        return pio_reverse32(expr_nested(e));
+    }
     if (*e->p == '-') {
         e->p++;
         if (!expr_enter(e)) {
             return 0;
         }
-        int64_t value = (int64_t)(0U - (uint64_t)expr_mul(e));
+        uint32_t value = 0U - expr_mul(e);
         e->ctx->expr_depth--;
         return value;
     }
     if (*e->p == '(') {
         e->p++;
-        int64_t v = expr_reverse(e);
+        uint32_t v = expr_nested(e);
         expr_skip_ws(e);
         if (*e->p == ')') {
             e->p++;
@@ -173,80 +208,30 @@ static int64_t expr_primary(expr_t *e)
         }
         return v;
     }
-    if ((*e->p >= '0') && (*e->p <= '9')) {
-        char num[35];
-        size_t k = 0;
-        while (((*e->p >= '0') && (*e->p <= '9')) || ((*e->p >= 'a') && (*e->p <= 'f')) ||
-               ((*e->p >= 'A') && (*e->p <= 'F')) || (*e->p == 'x') || (*e->p == 'X')) {
-            if (k < (sizeof(num) - 1U)) {
-                num[k] = *e->p;
-                k++;
-            } else {
-                e->ok = false;
-                return 0;
-            }
-            e->p++;
-        }
-        num[k] = '\0';
-        uint32_t u = 0;
-        if (!pa_uint_literal(num, &u)) {
-            e->ok = false;
-            return 0;
-        }
-        return (int64_t)u;
+
+    const char *start = e->p;
+    size_t length = strspn(start, PA_SYMBOL_CHARS);
+    e->p += length;
+    if (*start < '0' || *start > '9') {
+        return expr_symbol(e, start, length);
     }
-    if (((*e->p >= 'a') && (*e->p <= 'z')) || ((*e->p >= 'A') && (*e->p <= 'Z')) ||
-        (*e->p == '_')) {
-        char id[32];
-        size_t k = 0;
-        while (((*e->p >= 'a') && (*e->p <= 'z')) || ((*e->p >= 'A') && (*e->p <= 'Z')) ||
-               ((*e->p >= '0') && (*e->p <= '9')) || (*e->p == '_')) {
-            if (k >= (sizeof(id) - 1U)) {
-                /* Refuse to silently truncate; an over-long name would otherwise
-                 * alias a different symbol. Matches the ".../name too long" gate
-                 * on define and label declarations. */
-                e->ok = false;
-                return 0;
-            }
-            id[k] = *e->p;
-            k++;
-            e->p++;
-        }
-        id[k] = '\0';
-        /* An identifier is a define first, then a label (they share a namespace,
-         * so at most one matches). A declared define resolves lazily here; if its
-         * own expression is unresolvable the whole expression fails. */
-        if (pa_ieq(id, "one") || pa_ieq(id, "zero")) {
-            return pa_ieq(id, "one") ? 1 : 0;
-        }
-        if (pa_define_declared(e->ctx, id)) {
-            uint32_t dv = 0;
-            if (!resolve_define_value(e->ctx, id, &dv)) {
-                e->ok = false;
-                return 0;
-            }
-            return (int64_t)dv;
-        }
-        int lbl = pa_find_label(e->ctx, id);
-        if (lbl >= 0) {
-            return (int64_t)lbl;
-        }
+    uint32_t literal;
+    if (!parse_digits(start, length, &literal)) {
         e->ok = false;
         return 0;
     }
-    e->ok = false;
-    return 0;
+    return literal;
 }
 
-static int64_t expr_bit(expr_t *e) /* & | ^, tightest binary */
+static uint32_t expr_bit(expr_t *e) /* & | ^, tightest binary */
 {
-    int64_t v = expr_primary(e);
+    uint32_t v = expr_primary(e);
     for (;;) {
         expr_skip_ws(e);
         char c = *e->p;
         if ((c == '&') || (c == '|') || (c == '^')) {
             e->p++;
-            int64_t r = expr_primary(e);
+            uint32_t r = expr_primary(e);
             v = (c == '&') ? (v & r) : ((c == '|') ? (v | r) : (v ^ r));
         } else {
             break;
@@ -255,29 +240,25 @@ static int64_t expr_bit(expr_t *e) /* & | ^, tightest binary */
     return v;
 }
 
-static int64_t expr_mul(expr_t *e)
+static uint32_t expr_mul(expr_t *e)
 {
-    int64_t v = expr_bit(e);
+    uint32_t v = expr_bit(e);
     for (;;) {
         expr_skip_ws(e);
         char c = *e->p;
         if (c == '*') {
             e->p++;
-            /* Wrap in the unsigned domain so overflow is defined, not UB. */
-            v = (int64_t)((uint64_t)v * (uint64_t)expr_bit(e));
+            v *= expr_bit(e);
         } else if (c == '/') {
             e->p++;
-            int64_t r = expr_bit(e);
+            uint32_t r = expr_bit(e);
+            if (!e->evaluate) {
+                continue;
+            }
             if (r == 0) {
                 e->ok = false;
-            } else if ((v == INT64_MIN) && (r == -1)) {
-                /* INT64_MIN / -1 overflows (C11 6.5.5p6 UB); the true quotient
-                 * is unrepresentable. Truncated to 32 bits the answer is 0
-                 * either way, and no valid program divides like this. This
-                 * only keeps the pathological input defined under UBSan. */
-                v = INT64_MIN;
             } else {
-                v /= r;
+                v = (uint32_t)(signed_operand(v) / signed_operand(r));
             }
         } else {
             break;
@@ -286,18 +267,18 @@ static int64_t expr_mul(expr_t *e)
     return v;
 }
 
-static int64_t expr_add(expr_t *e)
+static uint32_t expr_add(expr_t *e)
 {
-    int64_t v = expr_mul(e);
+    uint32_t v = expr_mul(e);
     for (;;) {
         expr_skip_ws(e);
         char c = *e->p;
         if (c == '+') {
             e->p++;
-            v = (int64_t)((uint64_t)v + (uint64_t)expr_mul(e));
+            v += expr_mul(e);
         } else if (c == '-') {
             e->p++;
-            v = (int64_t)((uint64_t)v - (uint64_t)expr_mul(e));
+            v -= expr_mul(e);
         } else {
             break;
         }
@@ -305,23 +286,25 @@ static int64_t expr_add(expr_t *e)
     return v;
 }
 
-/* Shift `v` by `by`, computed in the unsigned domain so a negative value or a
- * shift wider than the type is defined rather than UB. A shift count outside
- * [0,63] is a malformed expression (no real program shifts that far), so flag it
- * and yield 0. */
-static int64_t expr_do_shift(expr_t *e, int64_t v, int64_t by, bool left)
+static uint32_t expr_do_shift(expr_t *e, uint32_t v, uint32_t by, bool left)
 {
-    if ((by < 0) || (by > 63)) {
+    if (!e->evaluate) {
+        return 0;
+    }
+    if (by >= 32U) {
         e->ok = false;
         return 0;
     }
-    uint64_t u = (uint64_t)v;
-    return (int64_t)(left ? (u << by) : (u >> by));
+    if (left) {
+        return v << by;
+    }
+    /* Sign-fill without relying on a compiler's right shift of negative values. */
+    return v <= INT32_MAX ? v >> by : ~(~v >> by);
 }
 
-static int64_t expr_shift(expr_t *e) /* << >>, loosest binary */
+static uint32_t expr_shift(expr_t *e) /* << >>, loosest binary */
 {
-    int64_t v = expr_add(e);
+    uint32_t v = expr_add(e);
     for (;;) {
         expr_skip_ws(e);
         if ((e->p[0] == '<') && (e->p[1] == '<')) {
@@ -337,48 +320,42 @@ static int64_t expr_shift(expr_t *e) /* << >>, loosest binary */
     return v;
 }
 
-/* `::` (32-bit reverse) binds loosest of all, matching pioasm's grammar: it
- * applies to the whole expression to its right (right-recursive). */
-static int64_t expr_reverse(expr_t *e)
+static uint32_t expr_nested(expr_t *e)
 {
     if (!expr_enter(e)) {
         return 0;
     }
-    expr_skip_ws(e);
-    int64_t v;
-    if ((e->p[0] == ':') && (e->p[1] == ':')) {
-        e->p += 2;
-        v = (int64_t)pio_reverse32((uint32_t)expr_reverse(e));
-    } else {
-        v = expr_shift(e);
-    }
+    uint32_t v = expr_shift(e);
     e->ctx->expr_depth--;
     return v;
 }
 
-/* Resolve an integer operand: a full expression (literal / define / label /
- * arithmetic). Truncated to 32 bits. Non-const ctx: evaluating an identifier may
- * lazily resolve and memoise a referenced define. */
-bool pa_resolve_uint(asm_ctx_t *ctx, const char *s, uint32_t *out)
+bool pa_parse_expression(asm_ctx_t *ctx, const char *s, uint32_t *out)
 {
-    expr_t e = {ctx, s, true};
-    int64_t v = expr_reverse(&e);
+    /* Two adjacent minus signs form the JMP post-decrement token. */
+    if (strstr(s, "--") != NULL) {
+        pa_set_error(ctx, "unexpected -- in expression");
+        return false;
+    }
+    expr_t e = {.ctx = ctx, .p = s, .ok = true, .evaluate = out != NULL};
+    uint32_t v = expr_nested(&e);
     expr_skip_ws(&e);
     if (!e.ok || (*e.p != '\0')) {
         return false;
     }
-    *out = (uint32_t)((uint64_t)v & 0xFFFFFFFFU);
+    if (out != NULL) {
+        *out = v;
+    }
     return true;
 }
 
 /* Ordinary operands require parentheses around compound expressions. */
 bool pa_resolve_value(asm_ctx_t *ctx, const char *s, uint32_t *out)
 {
-    if (*s != '(' &&
-        s[strspn(s, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_")] != '\0') {
+    if (*s != '(' && s[strspn(s, PA_SYMBOL_CHARS)] != '\0') {
         return false;
     }
-    return pa_resolve_uint(ctx, s, out);
+    return pa_parse_expression(ctx, s, out);
 }
 
 /* Join tokens [from, n) with single spaces into `buf` for expression parsing
@@ -410,33 +387,5 @@ bool pa_resolve_uint_join(asm_ctx_t *ctx, char *const tok[], uint8_t from, uint8
     if (!pa_join_tokens(tok, from, n, buf, sizeof(buf))) {
         return false;
     }
-    return pa_resolve_uint(ctx, buf, out);
-}
-
-/* Declare a `.define`d symbol without evaluating it: store the name and the raw
- * value expression for lazy resolution on first use (resolve_define_value).
- * Duplicate names are rejected (pioasm treats a redefinition as an error).
- * Returns false on failure (over-long name, over-long expression, duplicate, or
- * table full). */
-bool pa_declare_define(asm_ctx_t *ctx, const char *name, const char *expr, int line)
-{
-    if ((strlen(name) >= sizeof(ctx->defines[0].name)) ||
-        (strlen(expr) >= sizeof(ctx->defines[0].expr))) {
-        return false;
-    }
-    if (pa_define_declared(ctx, name)) {
-        return false;
-    }
-    if (ctx->define_count >= MAX_DEFINES) {
-        return false;
-    }
-    define_t *d = &ctx->defines[ctx->define_count];
-    (void)snprintf(d->name, sizeof(d->name), "%s", name);
-    (void)snprintf(d->expr, sizeof(d->expr), "%s", expr);
-    d->value = 0;
-    d->line = line;
-    d->resolved = false;
-    d->visiting = false;
-    ctx->define_count++;
-    return true;
+    return pa_parse_expression(ctx, buf, out);
 }

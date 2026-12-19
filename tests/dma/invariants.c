@@ -1,25 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 /* Sweep sizes, counts and abort points for unpaced memory transfers.
  * Each successful tick moves one element. */
-#include "unity.h"
-
-#include "pio_chip.h"
-#include "pio_dma.h"
-#include "pio_sim.h"
+#include "fixture.h"
 
 #include <string.h>
-
-static pio_sim_t pio;
-static pio_dma_t dma;
-
-void setUp(void)
-{
-    pio_sim_init(&pio);
-    pio_sim_t *blocks[] = {&pio};
-    pio_dma_init(&dma, blocks, 1);
-}
-
-void tearDown(void) { (void)0; }
 
 static uint8_t elem_bytes_of(pio_dma_size_t s) { return (uint8_t)(1U << (unsigned)s); }
 

@@ -12,6 +12,10 @@
 #include "pio_dma.h"
 #include "pio_sim.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /** Whole-chip composition: all PIO blocks + shared pads + DMA + clock tree. */
 typedef struct {
     pio_sim_t blocks[PIO_SIM_NUM_PIO]; /**< the device's PIO blocks (2 RP2040, 3 RP2350) */
@@ -43,5 +47,9 @@ uint64_t pio_chip_ticks_to_us(const pio_chip_t *c, uint64_t ticks);
 uint64_t pio_chip_ns_to_ticks(const pio_chip_t *c, uint64_t ns);
 /** Chip cycles that cover `us` microseconds (rounded up). */
 uint64_t pio_chip_us_to_ticks(const pio_chip_t *c, uint64_t us);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* PIO_CHIP_H */

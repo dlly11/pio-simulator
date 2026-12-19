@@ -11,10 +11,8 @@ static char lower_ascii(char c)
     return c;
 }
 
-bool pa_ieq(const char *a_in, const char *b_in)
+bool pa_ieq(const char *a, const char *b)
 {
-    const char *a = a_in;
-    const char *b = b_in;
     while (*a && *b) {
         if (lower_ascii(*a) != lower_ascii(*b)) {
             return false;
@@ -23,6 +21,17 @@ bool pa_ieq(const char *a_in, const char *b_in)
         b++;
     }
     return (*a == '\0') && (*b == '\0');
+}
+
+/* Some tables use hardware encodings as indices and leave reserved slots empty. */
+int pa_find_keyword(const char *token, const char *const names[], size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        if (names[i] != NULL && pa_ieq(token, names[i])) {
+            return (int)i;
+        }
+    }
+    return -1;
 }
 
 bool pa_identifier(const char *name)
@@ -36,16 +45,11 @@ bool pa_identifier(const char *name)
         "tx",      "rx",     "txput",  "txget",    "putget", "one",     "zero",    "rp2040",
         "rp2350",  "rxfifo", "txfifo", "left",     "right",  "auto",    "manual",
     };
-    const char *allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
-    if (*name == '\0' || (*name >= '0' && *name <= '9') || name[strspn(name, allowed)] != '\0') {
+    if (*name == '\0' || (*name >= '0' && *name <= '9') ||
+        name[strspn(name, PA_SYMBOL_CHARS)] != '\0') {
         return false;
     }
-    for (size_t i = 0; i < sizeof(keywords) / sizeof(keywords[0]); i++) {
-        if (pa_ieq(name, keywords[i])) {
-            return false;
-        }
-    }
-    return true;
+    return pa_find_keyword(name, keywords, sizeof(keywords) / sizeof(keywords[0])) < 0;
 }
 
 /* Consume a whole physical line, counting only source text against MAX_LINE.
@@ -122,47 +126,23 @@ static const char *token_end(const char *s)
     return p == s ? s + 1 : p;
 }
 
-/* Commas separate specific operands. They are never general whitespace. */
-static bool comma_allowed(char *const tok[], uint8_t n)
-{
-    if (n == 0U) {
-        return false;
-    }
-    const char *op = tok[0];
-    const char *last = tok[n - 1U];
-    if (pa_ieq(op, "jmp")) {
-        return n == 1U || (n == 2U && pa_ieq(last, "pin")) ||
-               (n == 3U && (pa_ieq(last, "--") || pa_ieq(last, "x") || pa_ieq(last, "y") ||
-                            pa_ieq(last, "osre"))) ||
-               (n == 4U && pa_ieq(last, "y"));
-    }
-    if (pa_ieq(op, "wait")) {
-        return pa_ieq(last, "gpio") || pa_ieq(last, "pin") || pa_ieq(last, "irq") ||
-               pa_ieq(last, "prev") || pa_ieq(last, "next");
-    }
-    if (pa_ieq(op, "mov")) {
-        return n > 1U && n == (pa_ieq(tok[1], "rxfifo") ? 3U : 2U);
-    }
-    return n == 2U && (pa_ieq(op, "in") || pa_ieq(op, "out") || pa_ieq(op, "set"));
-}
-
 bool pa_tokenize(asm_ctx_t *ctx, const char *line, pa_tokens_t *tokens)
 {
     const char *s = line;
     char *dst = tokens->buf;
     uint8_t n = 0;
-    uint8_t comma_at = 0;
+    tokens->comma_at = 0;
     while (*s != '\0') {
         if (*s == ' ') {
             s++;
             continue;
         }
         if (*s == ',') {
-            if (comma_at != 0U || !comma_allowed(tokens->items, n)) {
+            if (n == 0U || tokens->comma_at != 0U) {
                 pa_set_error(ctx, "unexpected comma");
                 return false;
             }
-            comma_at = n;
+            tokens->comma_at = n;
             s++;
             continue;
         }
@@ -178,7 +158,7 @@ bool pa_tokenize(asm_ctx_t *ctx, const char *line, pa_tokens_t *tokens)
         *dst++ = '\0';
         s = end;
     }
-    if (comma_at == n) {
+    if (tokens->comma_at == n) {
         pa_set_error(ctx, "missing operand");
         return false;
     }

@@ -35,7 +35,9 @@ int main(void)
                                         pio_dma_addr_rxf(0, 0), sizeof(capture), true));
     pio_dma_sniffer_enable(&chip.dma, 0, PIO_DMA_SNIFF_SUM, true);
     pio_sim_sm_set_enabled(pio, 0, true);
-    pio_chip_run(&chip, 16);
+    const pio_breakpoint_t done = {PIO_BREAK_DMA_COMPLETE, 0, 0};
+    pio_run_result_t result = pio_chip_run_until(&chip, 0, &done, 1, 32);
+    CHECK(result.status == PIO_RUN_HIT && result.ticks == 16);
     CHECK(!pio_dma_channel_is_busy(&chip.dma, 0));
     CHECK(memcmp(pattern, capture, sizeof(pattern)) == 0);
     CHECK(pio_dma_sniffer_get_data_accumulator(&chip.dma) == 510);

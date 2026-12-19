@@ -1,0 +1,12 @@
+; The middle range can be loaded with either GPIO base.
+.program middle_gpio
+    wait gpio 16
+    wait 0 gpio 31
+
+; GPIO 32 and up require the upper window.
+.program upper_gpio
+    wait 1 gpio 16
+    wait 0 gpio 32
+    wait 1 gpio 40
+    wait 0 gpio 47 [3]
+    wait pin 31

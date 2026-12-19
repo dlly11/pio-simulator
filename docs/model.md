@@ -6,7 +6,9 @@ also services DMA. Use only one of these for a given clock. The clock tree
 converts elapsed ticks to time, with defaults of 125 MHz on RP2040 and
 150 MHz on RP2350. `pio_clk_validate` checks the crystal range (1–15 MHz
 or 1–50 MHz), PLL VCO (750–1600 MHz), PLL output (up to 133 or 150 MHz)
-and dividers. Time conversions use the full ratio, saturating at `UINT64_MAX`.
+and dividers. On RP2040, the `clk_sys` divider must be 1 or at least 2.
+This restriction does not apply to state machine dividers. Time conversions
+use the full ratio, saturating at `UINT64_MAX`.
 
 ## Order within a tick
 
@@ -19,8 +21,8 @@ and dividers. Time conversions use the full ratio, saturating at `UINT64_MAX`.
    Unwritten bits retain their latched state. An IRQ set wins a simultaneous
    clear. Every waiter sees the same flag value.
 4. Run instruction hooks for committed instructions and the device callback
-   for each block. Update the bus keeper, increment the cycle count and emit
-   cycle snapshots, including idle, stalled and delayed cycles.
+   for each block. Update the bus keeper and advance all blocks' cycle
+   counters before emitting snapshots, including idle, stalled and delayed cycles.
 5. On a chip tick, service up to one DMA element. Chip breakpoints observe
    the result. A cycle trace sees the FIFO state before DMA.
 
@@ -28,7 +30,26 @@ An SM output written on clock `n` can be sampled by a second SM on `n + 4`
 with synchronisation, or `n + 2` with bypass. Bypass is per block and retains
 the input register. For test setup, `pio_sim_sync_settle` primes the registers
 from stable inputs without advancing time. The [board comparison](../tests/hardware/README.md)
-checks this timing with a repeated waveform.
+lets you check this timing with a repeated waveform.
+
+## Hooks and breakpoints
+
+Instruction hooks run in block and SM order. If a callback calls
+`pio_sim_sm_exec`, a successful host instruction fires its hook immediately.
+Pending notifications retain the PC and word from the clocked instruction.
+Register accessors still read the current state. Replacing or detaching a
+hook takes effect on the next dispatch, even on the same clock.
+
+Instruction and device callbacks on cycle `n` can schedule inputs starting at `n + 1`.
+A cycle trace already sees the advanced counter and can schedule an input
+for that value. An invalid event list leaves the previous schedule intact.
+
+`pio_sim_run_until` watches one block. On a chip, use `pio_chip_run_until`
+to watch one block or `pio_chip_run_until_any` to watch several. Conditions
+are checked in array order before the first tick and after each complete
+tick. A chip run can stop on `PIO_BREAK_DMA_COMPLETE` when a channel finishes
+a block during that run, including quiet and self-triggered transfers.
+An old interrupt flag cannot trigger this breakpoint.
 
 ## State and stalls
 
@@ -56,8 +77,15 @@ checks this timing with a repeated waveform.
 ## GPIO and DMA limits
 
 Each block sees a 32-pin window. RP2350 can shift that window by 16 to
-reach GPIO 47. Host pin indices are absolute. The model exposes the full
-window regardless of the pins bonded out on a specific package or board.
+reach GPIO 47. The model exposes the full window regardless of the pins
+bonded out on a specific package or board.
+
+Host pin access, stimulus, snapshots and breakpoints use absolute GPIO
+numbers. State machine pin bases and `pio_sim_sm_set_consecutive_pindirs`
+use positions within the window. In [example 11](../examples/README.md),
+`pio_sim_set_pin(first, 40, true)` drives the pin that
+`sm_config_set_in_pins(&config, 24)` selects at base 16.
+The [assembler](assembler.md) translates absolute `wait gpio` operands at load time.
 
 Joining a shared group preserves output latches and starts a fresh set of
 pads. Configure pin routing, external inputs and pulls after joining.
@@ -75,6 +103,19 @@ Requests are sampled as levels and transfers are atomic. The model omits
 bus pipelines, other peripherals, bus errors and RP2350 memory protection.
 Byte and halfword TX writes replicate across 32 bits. For a right-shifted
 UART byte, read `pio_dma_addr_rxf_offset(block, sm, 3)` with `DMA_SIZE_8`.
+
+Select `PIO_DMA_DREQ_PIO_TX(block, sm)` or `PIO_DMA_DREQ_PIO_RX(block, sm)`
+to pace a channel from the corresponding FIFO. Only the selected request
+gates a transfer. With the default `PIO_DMA_TREQ_FORCE`, a full TX FIFO
+drops a write and sets `PIO_FDEBUG_TXOVER`. An empty RX FIFO returns zero
+in the model and sets `PIO_FDEBUG_RXUNDER`. Both transfers count towards
+DMA completion.
+
+When a transfer finishes, the simulator records the completion and handles
+any self-trigger before raising the interrupt and calling its hook. A hook
+can acknowledge the interrupt and reconfigure an idle channel. The original
+chain target is triggered after the hook returns. A quiet channel defers
+the interrupt and hook until a null trigger.
 
 ## Instance lifetime and ownership
 

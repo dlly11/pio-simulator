@@ -5,7 +5,7 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] (0.3.0)
+## [Unreleased] (0.4.0)
 
 ### Fixed
 
@@ -19,20 +19,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rates during time conversion and saturate results that exceed 64 bits.
 - Handle more pioasm syntax, symbol scope and invalid directives. Test
   encodings, configuration and rejections against the SDK assembler.
+- Reject misplaced operand commas, post-decrement in expressions, `push`
+  without an RX queue and RP2350 autopush with indexed RX slots.
+- Check syntax in unused definitions, allow bit reversal after binary
+  operators and accept zero-padded literals that fit in 32 bits.
+- Preserve signed division and right shifts through named definitions.
+  Check absolute `wait gpio` operands against the selected RP2350 window
+  and report the physical GPIO when a machine stalls.
+- Allow trace hooks to detach during a tick. Reject late stimulus without
+  discarding pending events and advance all blocks before cycle callbacks.
+- Preserve the original PC and instruction in pending trace notifications
+  when a callback executes a host instruction on another machine.
+- Check RP2040 system clock dividers and DMA interrupt acknowledgements.
+- Release instruction memory after failed setup in the shared-memory guide.
 
 ### Added
 
 - Program placement and removal, SM claims, checked setup, GPIO initialisation
   and opt-in strict index validation. Check host access to indexed RX slots.
+- `pio_sim_add_program_and_init_sm` places a program and initialises one
+  state machine together. Failed attempts leave both unchanged.
 - Scheduled inputs, stall reports, breakpoints, disassembly, cycle traces,
   VCD output and a Pico/Pico 2 timing comparison.
+- Cross-block and DMA completion breakpoints, C++ linkage and a POSIX UART
+  recorder for timing, fractional divider and RX stall comparisons.
 - RP2350 DMA count and address modes, RX FIFO byte offsets, and examples
   for UART RX, I²C, IRQ synchronisation, capture, PIO v1 and unit tests.
+- Exhaustive instruction round trips across side-set layouts and GPIO window
+  checks, generated pioasm cases and repeatable comparisons between builds.
 
 ### Changed
 
 - Single-source IRQ enables now take an SDK source index.
-- The layouts of `pio_sm_t` and `dma_channel_config` changed.
+- Only the selected DMA request paces a transfer. Unpaced FIFO overruns
+  and underruns now complete the transfer and set the corresponding debug flag.
+- The layouts of `pio_sim_t`, `pio_sm_t`, `pio_program_t`, `pio_dma_t` and
+  `dma_channel_config` changed. Rebuild consumers with matching headers.
+- The CMake target leaves the choice of language standard to the consumer.
+  The library still builds as C11.
 - Versioned CMake requests must match the package's major and minor versions.
 - A checkout without Unity builds the library by default. Explicitly enabled
   tests still require the submodule.

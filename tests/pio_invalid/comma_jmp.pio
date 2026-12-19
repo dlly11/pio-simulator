@@ -1,0 +1,2 @@
+.program bad
+jmp, pin 0

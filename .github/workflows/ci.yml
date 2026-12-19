@@ -38,6 +38,11 @@ jobs:
         run: cmake --build build
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: Compare execution, DMA and breakpoints across compilers
+        if: matrix.cc == 'clang-21'
+        run: >
+          python3 tests/differential/compare.py . --platform ${{ matrix.platform }}
+          --reference-cc gcc --cc clang-21
 
   sanitizers:
     runs-on: ubuntu-24.04
@@ -73,6 +78,7 @@ jobs:
       fail-fast: false
       matrix:
         platform: [RP2350, RP2040]
+        sdk: ['2.1.0', '2.3.1']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -83,17 +89,18 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: raspberrypi/pico-sdk
-          ref: '2.1.0'
+          ref: ${{ matrix.sdk }}
           path: pico-sdk
       - name: Checkout matching Pico examples
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: raspberrypi/pico-examples
-          ref: 'sdk-2.1.0'
+          ref: sdk-${{ matrix.sdk }}
           path: pico-examples
       - name: Build pioasm
         run: |
           cmake -S pico-sdk/tools/pioasm -B build-pioasm -G Ninja \
+            -DPIOASM_VERSION_STRING="${{ matrix.sdk }}" \
             -DCMAKE_CXX_FLAGS="-include cstdint"
           cmake --build build-pioasm
       - name: Configure (with pioasm)
@@ -147,7 +154,7 @@ jobs:
           sudo bash /tmp/llvm.sh 21 all
       - name: Check formatting
         run: |
-          find lib tests examples -type f \( -name '*.c' -o -name '*.h' \) \
+          find lib tests examples -type f \( -name '*.c' -o -name '*.cpp' -o -name '*.h' \) \
             -print0 | xargs -0 clang-format-21 --dry-run --Werror
 
   fuzz:
@@ -216,33 +223,31 @@ jobs:
             ( cd "build-$plat" && LLVM_PROFILE_FILE="$GITHUB_WORKSPACE/prof/$plat-%p-%m.profraw" \
               ctest --output-on-failure )
           done
-      - name: Report, gate at 80%, and render HTML
+      - name: Report coverage and check the combined 80% minimum
         run: |
-          set -o pipefail  # don't let a failing llvm-cov hide behind `| tee` / `| jq`
-          llvm-profdata-21 merge -sparse prof/*.profraw -o merged.profdata
-          objects=()
-          for exe in build-RP*/tests/{test_pio_*,pio_trace}; do
-            if [[ -f "$exe" && -x "$exe" ]]; then
-              objects+=(-object "$exe")
-            fi
+          set -euo pipefail
+          # Feature gates change the control flow of functions with the same
+          # name. Keep their LLVM profiles separate and combine line counts.
+          for plat in RP2040 RP2350; do
+            llvm-profdata-21 merge -sparse prof/"$plat"-*.profraw -o "$plat.profdata"
+            args=(-instr-profile="$plat.profdata" -ignore-filename-regex='/(tests|third_party)/')
+            for exe in "build-$plat"/tests/{test_pio_*,pio_trace}; do
+              if [[ -f "$exe" && -x "$exe" ]]; then
+                args+=(-object "$exe")
+              fi
+            done
+            {
+              echo "### $plat library coverage"
+              echo '```'
+              llvm-cov-21 report "${args[@]}"
+              echo '```'
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            llvm-cov-21 export "${args[@]}" -summary-only | jq '.data[0].totals.lines' > "$plat.json"
+            llvm-cov-21 show "${args[@]}" -format=html -output-dir="coverage-html/$plat"
           done
-          test "${#objects[@]}" -gt 0
-          IGNORE='(tests|third_party|unity)'
-          llvm-cov-21 report "${objects[@]}" -instr-profile=merged.profdata \
-            -ignore-filename-regex="$IGNORE" | tee coverage.txt
-          {
-            echo '### Coverage: lib/src, RP2040 + RP2350 merged'
-            echo '```'
-            cat coverage.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          PCT=$(llvm-cov-21 export "${objects[@]}" -instr-profile=merged.profdata -summary-only \
-            -ignore-filename-regex="$IGNORE" | jq '.data[0].totals.lines.percent')
-          echo "Total line coverage: $PCT%"
-          awk -v p="$PCT" 'BEGIN { if (p+0 < 80) { print "FAIL: below the 80% gate"; exit 1 }
-            print "PASS: at or above the 80% gate" }'
-          llvm-cov-21 show "${objects[@]}" -instr-profile=merged.profdata -format=html \
-            -ignore-filename-regex="$IGNORE" -output-dir=coverage-html
+          pct=$(jq -s '100 * (map(.covered) | add) / (map(.count) | add)' RP2040.json RP2350.json)
+          printf 'Combined line coverage %.2f%%\n' "$pct" | tee -a "$GITHUB_STEP_SUMMARY"
+          awk -v p="$pct" 'BEGIN { exit (p < 80) }'
       - name: Upload HTML coverage report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -257,19 +262,22 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install toolchain
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build g++
       - name: Install pio_sim to a prefix
         run: |
           cmake -B build -G Ninja -DPIO_SIM_PLATFORM=${{ matrix.platform }} \
             -DPIO_SIM_BUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX="$PWD/prefix"
           cmake --build build
           cmake --install build
-      - name: Build and run the find_package consumer
+      - name: Build and run independent C and C++ find_package consumers
         run: |
-          cmake -S tests/consumer -B build-consumer -G Ninja \
-            -DCMAKE_PREFIX_PATH="$PWD/prefix"
-          cmake --build build-consumer
-          ./build-consumer/consumer
+          for lang in C CXX; do
+            cmake -S tests/consumer -B "build-$lang" -G Ninja \
+              -DCMAKE_PREFIX_PATH="$PWD/prefix" -DCONSUMER_LANGUAGES="$lang"
+            cmake --build "build-$lang"
+          done
+          ./build-C/consumer
+          ./build-CXX/consumer_cpp
 
   examples:
     runs-on: ubuntu-24.04
@@ -311,20 +319,25 @@ jobs:
 
   reference-firmware:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: ['2.1.0', '2.3.1']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Checkout Pico SDK
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: raspberrypi/pico-sdk
-          ref: '2.1.0'
+          ref: ${{ matrix.sdk }}
           path: pico-sdk
       - name: Cross-compile the GPIO timing reference
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build gcc-arm-none-eabi libnewlib-arm-none-eabi \
             libstdc++-arm-none-eabi-newlib
-          cmake -S pico-sdk/tools/pioasm -B build-asm -G Ninja -DCMAKE_CXX_FLAGS="-include cstdint"
+          cmake -S pico-sdk/tools/pioasm -B build-asm -G Ninja \
+            -DPIOASM_VERSION_STRING="${{ matrix.sdk }}" -DCMAKE_CXX_FLAGS="-include cstdint"
           cmake --build build-asm
           cmake --install build-asm --prefix "$PWD/tools"
           for board in pico pico2; do

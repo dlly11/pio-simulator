@@ -1,0 +1,2 @@
+.program bad
+loop: .word 0xffff

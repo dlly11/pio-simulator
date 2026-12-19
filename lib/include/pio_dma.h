@@ -14,6 +14,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* ── Transfer endpoints ────────────────────────────────────────────────────── */
 
 /** Element size, SDK-spelled (enum dma_channel_transfer_size). */
@@ -108,8 +112,8 @@ void channel_config_set_read_increment(dma_channel_config *c, bool incr);
 void channel_config_set_write_increment(dma_channel_config *c, bool incr);
 /** Select a PIO FIFO, timer or PIO_DMA_TREQ_FORCE. An unknown request never fires. */
 void channel_config_set_dreq(dma_channel_config *c, uint8_t dreq);
-/** Channel to trigger on completion (SDK channel_config_set_chain_to; taken
- *  modulo PIO_SIM_DMA_NUM_CHANNELS, chain to self = no chain). */
+/** Trigger another channel on completion. Chain to self to disable chaining.
+ * Invalid channels wrap in normal builds and abort in strict builds. */
 void channel_config_set_chain_to(dma_channel_config *c, uint8_t chain_to);
 /** Element size 8/16/32-bit (SDK channel_config_set_transfer_data_size;
  *  clamped to DMA_SIZE_32). */
@@ -195,7 +199,8 @@ typedef struct pio_dma {
     pio_dma_timer_t timer[PIO_SIM_DMA_NUM_TIMERS]; /**< Pacing timers. */
     pio_dma_sniffer_t sniff;                       /**< Shared CRC and checksum unit. */
 
-    uint32_t intr;                       /**< raw completion flags (W1C)   */
+    uint32_t intr;      /**< raw completion flags (W1C)   */
+    uint32_t completed; /**< Channels that finished a block on the last DMA tick. */
     uint32_t inte[PIO_SIM_DMA_NUM_IRQS]; /**< per-line enable              */
     uint32_t intf[PIO_SIM_DMA_NUM_IRQS]; /**< per-line force               */
     uint8_t high_next;                   /**< Next high-priority slot within this round. */
@@ -214,7 +219,9 @@ dma_channel_config pio_dma_channel_get_default_config(uint8_t ch);
 /** Program a channel and optionally trigger it (SDK dma_channel_configure,
  * with the controller passed explicitly). Enables the channel. Use the
  * dma_encode_* helpers for the count. A narrow FIFO write repeats the byte
- * or halfword across all 32 bits. Memory remains caller-owned. Provide valid
+ * or halfword across all 32 bits. Only TREQ paces the transfer. Unpaced full
+ * TX writes are dropped and empty RX reads return zero, setting FDEBUG.
+ * Memory remains caller-owned. Provide valid
  * storage for every address reached, including reverse and repeating runs. */
 void pio_dma_channel_configure(pio_dma_t *d, uint8_t ch, const dma_channel_config *c,
                                pio_dma_addr_t write_addr, pio_dma_addr_t read_addr,
@@ -286,7 +293,8 @@ void pio_dma_irqn_set_channel_mask_enabled(pio_dma_t *d, uint8_t irq_index, uint
                                            bool enabled);
 /** INTS bit for `ch` on line `irq_index` (dma_irqn_get_channel_status). */
 bool pio_dma_irqn_get_channel_status(const pio_dma_t *d, uint8_t irq_index, uint8_t ch);
-/** W1C the completion flag for `ch` (dma_irqn_acknowledge_channel). */
+/** Clear the shared channel flag on a valid IRQ line. Invalid lines are
+ * ignored in normal builds and abort in strict builds. */
 void pio_dma_irqn_acknowledge_channel(pio_dma_t *d, uint8_t irq_index, uint8_t ch);
 
 /** Raw completion flags, INTR (sim extension read-back). */
@@ -300,5 +308,9 @@ uint32_t pio_dma_get_intf(const pio_dma_t *d, uint8_t irq_index);
 /** Force (or clear) channel `ch`'s IRQ on line `irq_index`, the INTF path. Sim
  * extension: the SDK exposes no DMA force helper. */
 void pio_dma_irqn_force_channel(pio_dma_t *d, uint8_t irq_index, uint8_t ch, bool on);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* PIO_DMA_H */

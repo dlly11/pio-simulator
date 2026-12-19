@@ -30,6 +30,12 @@ int main(int argc, char **argv)
     case 'd':
         pio_dma_channel_abort(&chip.dma, PIO_SIM_DMA_NUM_CHANNELS);
         break;
+    case 'a':
+        pio_dma_irqn_acknowledge_channel(&chip.dma, PIO_SIM_DMA_NUM_IRQS, 0);
+        break;
+    case 'c':
+        channel_config_set_chain_to(&chip.dma.ch[0].ctrl, PIO_SIM_DMA_NUM_CHANNELS);
+        break;
     default:
         break;
     }

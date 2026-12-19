@@ -1,0 +1,2 @@
+.program out_of_range
+    wait 1 gpio 48

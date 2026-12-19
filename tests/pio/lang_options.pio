@@ -1,0 +1,9 @@
+.program first_option
+.lang_opt python sideset_init = pico.PIO.OUT_HIGH
+.lang_opt python out_init = pico.PIO.OUT_LOW
+.side_set 1
+public entry: set x, 7 side 1
+
+.program second_option
+.lang_opt python out_shiftdir = 1
+set y, 9

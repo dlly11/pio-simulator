@@ -2,8 +2,6 @@
 #include "pio_debug.h"
 #include "pio_sim_internal.h"
 
-#include <stdio.h>
-
 void pio_sim_capture(const pio_sim_t *pio, pio_sim_snapshot_t *sample)
 {
     uint64_t levels;
@@ -53,6 +51,9 @@ bool pio_sim_set_stimulus(pio_sim_t *pio, const pio_stimulus_t *events, size_t c
     if (pio == NULL || (events == NULL && count != 0U)) {
         return false;
     }
+    if (count != 0U && pio->inputs_applied && events[0].cycle == pio->cycle) {
+        return false;
+    }
     uint64_t first = pio->cycle;
     for (size_t i = 0; i < count; i++) {
         const pio_stimulus_t *e = &events[i];
@@ -83,42 +84,7 @@ void pio_apply_events(pio_sim_t *pio)
     }
 }
 
-static const char *stall_description(pio_stall_t reason)
-{
-    switch (reason) {
-    case PIO_STALL_TX:
-        return "TX FIFO empty";
-    case PIO_STALL_RX:
-        return "RX FIFO full";
-    case PIO_STALL_REFILL:
-        return "waiting one clock for autopull";
-    case PIO_STALL_PIN:
-        return "waiting for pin level";
-    case PIO_STALL_IRQ:
-        return "waiting for IRQ flag";
-    case PIO_STALL_NONE:
-        return "running";
-    }
-    return "unknown stall";
-}
-
-bool pio_sim_describe_stall(const pio_sim_t *pio, uint8_t sm, char *text, size_t size)
-{
-    if (pio == NULL || sm >= PIO_SIM_NUM_SM || text == NULL || size == 0U) {
-        return false;
-    }
-    const pio_sm_t *s = &pio->sm[sm];
-    char insn[64];
-    if (!s->stalled || !pio_sim_disassemble(s->last_insn, &s->config, insn, sizeof(insn))) {
-        text[0] = '\0';
-        return false;
-    }
-    int n = snprintf(text, size, "SM%u PC %u (%s) %s", sm, s->last_pc, insn,
-                     stall_description(s->stall_reason));
-    return n >= 0 && (size_t)n < size;
-}
-
-static bool valid_point(const pio_breakpoint_t *point)
+static bool valid_point(const pio_breakpoint_t *point, bool on_chip)
 {
     switch (point->kind) {
     case PIO_BREAK_PC:
@@ -134,11 +100,14 @@ static bool valid_point(const pio_breakpoint_t *point)
         return point->index < PIO_SIM_NUM_PINS && point->value < 2U;
     case PIO_BREAK_PIN_CHANGE:
         return point->index < PIO_SIM_NUM_PINS;
+    case PIO_BREAK_DMA_COMPLETE:
+        return on_chip && point->index < PIO_SIM_DMA_NUM_CHANNELS;
     }
     return false;
 }
 
-static bool matched(const pio_sim_t *pio, const pio_breakpoint_t *point, uint64_t initial)
+static bool matched(const pio_sim_t *pio, const pio_breakpoint_t *point, uint64_t initial,
+                    uint32_t completed)
 {
     uint8_t i = point->index;
     switch (point->kind) {
@@ -157,26 +126,50 @@ static bool matched(const pio_sim_t *pio, const pio_breakpoint_t *point, uint64_
         return pio_sim_get_pin(pio, i) == (point->value != 0U);
     case PIO_BREAK_PIN_CHANGE:
         return pio_sim_get_pin(pio, i) != ((initial & (UINT64_C(1) << i)) != 0U);
+    case PIO_BREAK_DMA_COMPLETE:
+        return (completed & (UINT32_C(1) << i)) != 0U;
     }
     return false;
 }
 
-static pio_run_result_t run_until(pio_chip_t *chip, pio_sim_t *pio, const pio_breakpoint_t *points,
-                                  size_t count, uint64_t max_ticks)
+/* Normalise either public array one entry at a time. The caller's list can
+ * be arbitrarily long, and a standalone block always has index zero. */
+typedef struct {
+    size_t count;
+    uint8_t block;
+    const pio_breakpoint_t *single;
+    const pio_chip_breakpoint_t *multi;
+} breakpoint_list_t;
+
+static pio_chip_breakpoint_t breakpoint_at(const breakpoint_list_t *list, size_t i)
+{
+    if (list->multi != NULL) {
+        return list->multi[i];
+    }
+    return (pio_chip_breakpoint_t){list->block, list->single[i]};
+}
+
+static pio_run_result_t run_until(pio_sim_t *standalone, pio_chip_t *chip, breakpoint_list_t list,
+                                  uint64_t max_ticks)
 {
     pio_run_result_t result = {PIO_RUN_INVALID, 0, SIZE_MAX};
-    if (pio == NULL || points == NULL || count == 0U) {
+    pio_sim_t *blocks = chip == NULL ? standalone : chip->blocks;
+    uint8_t block_count = chip == NULL ? 1U : PIO_SIM_NUM_PIO;
+    if (blocks == NULL || list.count == 0U || (list.single == NULL && list.multi == NULL)) {
         return result;
     }
-    for (size_t i = 0; i < count; i++) {
-        if (!valid_point(&points[i])) {
+    for (size_t i = 0; i < list.count; i++) {
+        pio_chip_breakpoint_t entry = breakpoint_at(&list, i);
+        if (entry.block >= block_count || !valid_point(&entry.point, chip != NULL)) {
             return result;
         }
     }
-    uint64_t initial = pio_pads_live(pio->pads);
+    uint64_t initial = pio_pads_live(blocks[0].pads);
+    uint32_t completed = 0;
     for (;;) {
-        for (size_t i = 0; i < count; i++) {
-            if (matched(pio, &points[i], initial)) {
+        for (size_t i = 0; i < list.count; i++) {
+            pio_chip_breakpoint_t entry = breakpoint_at(&list, i);
+            if (matched(&blocks[entry.block], &entry.point, initial, completed)) {
                 result.status = PIO_RUN_HIT;
                 result.breakpoint = i;
                 return result;
@@ -187,9 +180,10 @@ static pio_run_result_t run_until(pio_chip_t *chip, pio_sim_t *pio, const pio_br
             return result;
         }
         if (chip == NULL) {
-            pio_sim_tick(pio);
+            pio_sim_tick(standalone);
         } else {
             pio_chip_tick(chip);
+            completed = chip->dma.completed;
         }
         result.ticks++;
     }
@@ -198,11 +192,20 @@ static pio_run_result_t run_until(pio_chip_t *chip, pio_sim_t *pio, const pio_br
 pio_run_result_t pio_sim_run_until(pio_sim_t *pio, const pio_breakpoint_t *points, size_t count,
                                    uint64_t max_ticks)
 {
-    return run_until(NULL, pio, points, count, max_ticks);
+    breakpoint_list_t list = {.count = count, .single = points};
+    return run_until(pio, NULL, list, max_ticks);
 }
 
 pio_run_result_t pio_chip_run_until(pio_chip_t *chip, uint8_t block, const pio_breakpoint_t *points,
                                     size_t count, uint64_t max_ticks)
 {
-    return run_until(chip, pio_chip_pio(chip, block), points, count, max_ticks);
+    breakpoint_list_t list = {.count = count, .block = block, .single = points};
+    return run_until(NULL, chip, list, max_ticks);
+}
+
+pio_run_result_t pio_chip_run_until_any(pio_chip_t *chip, const pio_chip_breakpoint_t *points,
+                                        size_t count, uint64_t max_ticks)
+{
+    breakpoint_list_t list = {.count = count, .multi = points};
+    return run_until(NULL, chip, list, max_ticks);
 }

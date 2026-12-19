@@ -11,14 +11,19 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define PIO_ASM_MAX_INSNS PIO_SIM_INSN_COUNT /**< Largest program in words. */
+#define PIO_ASM_NAME_LEN 32U                 /**< Identifier capacity including NUL. */
 #define PIO_ASM_ERR_LEN 128U                 /**< Diagnostic capacity including NUL. */
 #define PIO_ASM_MAX_PUBLIC 8U                /**< Public labels per program. */
 
 /** Public label and its offset from the start of the program. */
 typedef struct {
-    char name[32]; /**< Label identifier (NUL-terminated). */
-    uint8_t index; /**< Instruction index of the label, relative to program start. */
+    char name[PIO_ASM_NAME_LEN]; /**< Label identifier (NUL-terminated). */
+    uint8_t index;               /**< Instruction index of the label, relative to program start. */
 } pio_public_label_t;
 
 /** Pin count and optional shift settings from .in, .out or .set. */
@@ -48,10 +53,11 @@ typedef struct {
     pio_public_label_t public_labels[PIO_ASM_MAX_PUBLIC]; /**< Collected public labels. */
     uint8_t public_count; /**< Number of valid entries in public_labels[]. */
 
-    char name[32];                   /**< .program name (NUL-terminated). */
+    char name[PIO_ASM_NAME_LEN];     /**< .program name (NUL-terminated). */
     bool has_origin;                 /**< True if .origin was given. */
     uint8_t origin;                  /**< .origin: absolute load address */
     int pio_version;                 /**< .pio_version: 0 or 1; -1 if unset */
+    uint8_t used_gpio_ranges;        /**< WAIT GPIO references, one bit per 16 absolute pins. */
     bool has_clock_div;              /**< .clock_div */
     double clock_div;                /**< .clock_div divisor value. */
     bool has_fifo_join;              /**< .fifo */
@@ -72,13 +78,17 @@ typedef struct {
  * On failure, inspect out->error and out->error_line. */
 bool pio_asm_assemble(const char *src, const char *name, pio_program_t *out);
 
-/** Check space, target version and origin without writing to instruction memory. */
+/** Check space, GPIO window, target version and origin without writing memory. */
 bool pio_sim_can_add_program(const pio_sim_t *pio, const pio_program_t *prog);
 /** Check a specific location for a program. */
 bool pio_sim_can_add_program_at_offset(const pio_sim_t *pio, const pio_program_t *prog,
                                        uint8_t offset);
 /** Load and relocate at the fixed origin or highest free address. Returns the offset or -1. */
 int pio_sim_add_program(pio_sim_t *pio, const pio_program_t *prog);
+/** Place a program and initialise the SM using all program directives.
+ * Returns the offset and leaves the SM disabled there. On failure returns
+ * -1 without changing the SM or instruction memory. SM claims are independent. */
+int pio_sim_add_program_and_init_sm(pio_sim_t *pio, uint8_t sm, const pio_program_t *prog);
 /** Load into a free range. Returns the offset or -1. Leaves all SMs unchanged. */
 int pio_sim_add_program_at_offset(pio_sim_t *pio, const pio_program_t *prog, uint8_t offset);
 /** Release the matching allocation. Instructions remain readable until overwritten. */
@@ -88,10 +98,10 @@ void pio_sim_clear_instruction_memory(pio_sim_t *pio);
 /** Build an SDK-style default config from all directives, relocating the wrap addresses. */
 bool pio_asm_get_program_config(const pio_program_t *prog, uint8_t offset, pio_sm_config *config);
 
-/** Load at an explicit offset, allowing overwrites. Relocate JMPs, set the PC
+/** Load at an explicit offset, allowing overwrites. Relocate JMP and WAIT GPIO, set the PC
  * to the first word and apply wrap and side-set. Returns false on invalid
- * inputs, unsupported PIO version or insufficient space. For automatic
- * placement with overlap checks, use pio_sim_add_program. */
+ * inputs, incompatible GPIO window or PIO version, or insufficient space.
+ * For automatic placement with overlap checks, use pio_sim_add_program. */
 bool pio_asm_load_program(pio_sim_t *pio, uint8_t sm, uint8_t offset, const pio_program_t *prog);
 
 /** Load at the declared origin, defaulting to offset zero. */
@@ -100,5 +110,9 @@ bool pio_asm_load_program_at_origin(pio_sim_t *pio, uint8_t sm, const pio_progra
 /** Overlay the clock, FIFO, status, pin count and shift directives that
  * were specified. Loading a program sets wrap and side-set separately. */
 void pio_asm_apply_program_config(pio_sim_t *pio, uint8_t sm, const pio_program_t *prog);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* PIO_ASM_H */

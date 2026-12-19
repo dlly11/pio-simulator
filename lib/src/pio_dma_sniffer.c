@@ -1,15 +1,14 @@
 /* SPDX-License-Identifier: MIT */
 #include "pio_dma_internal.h"
-#include "pio_sim_internal.h"
 
 void pio_dma_sniffer_enable(pio_dma_t *d, uint8_t ch, pio_dma_sniff_calc_t mode,
                             bool force_channel_enable)
 {
     d->sniff.en = true;
-    d->sniff.chan = pio_checked_index(ch, PIO_SIM_DMA_NUM_CHANNELS);
+    d->sniff.chan = dma_channel_index(ch);
     d->sniff.calc = (uint8_t)mode;
     if (force_channel_enable) {
-        d->ch[pio_checked_index(ch, PIO_SIM_DMA_NUM_CHANNELS)].ctrl.sniff_en = true;
+        d->ch[d->sniff.chan].ctrl.sniff_en = true;
     }
 }
 

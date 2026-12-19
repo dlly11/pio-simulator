@@ -3,3 +3,6 @@
     wait 0 gpio 5
     wait 1 pin 3
     wait 1 irq 2
+    wait gpio, 5
+    wait 1 pin, 3
+    wait irq, 2 rel

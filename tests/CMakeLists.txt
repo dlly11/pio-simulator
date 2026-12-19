@@ -4,18 +4,34 @@ target_include_directories(unity PUBLIC
     "${PROJECT_SOURCE_DIR}/third_party/unity/src" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_definitions(unity PUBLIC UNITY_INCLUDE_CONFIG_H)
 
-foreach(t test_pio_debug test_pio_disasm test_pio_resources test_pio_sim test_pio_asm
-          test_pio_gpio test_pio_clk test_pio_dma test_pio_dma_invariants test_pio_programs)
-    add_executable(${t} ${t}.c)
-    target_link_libraries(${t} PRIVATE pio_sim unity)
-    pio_sim_warnings(${t})
-    add_test(NAME ${t} COMMAND ${t})
+function(pio_unit_test name)
+    add_executable(${name} ${ARGN})
+    target_link_libraries(${name} PRIVATE pio_sim unity)
+    pio_sim_warnings(${name})
+    if(PIO_SIM_STRICT)
+        target_compile_definitions(${name} PRIVATE PIO_SIM_STRICT=1)
+    endif()
+    add_test(NAME ${name} COMMAND ${name})
+endfunction()
+
+foreach(t debug disasm resources gpio clk programs)
+    pio_unit_test(test_pio_${t} test_pio_${t}.c)
 endforeach()
 
-add_executable(test_pio_conformance conformance/test_pio_conformance.c)
-target_link_libraries(test_pio_conformance PRIVATE pio_sim unity)
-pio_sim_warnings(test_pio_conformance)
-add_test(NAME test_pio_conformance COMMAND test_pio_conformance)
+function(pio_suite suite primary)
+    pio_unit_test(test_pio_${suite} ${suite}/${primary}.c ${suite}/fixture.c)
+    foreach(part IN LISTS ARGN)
+        pio_unit_test(test_pio_${suite}_${part} ${suite}/${part}.c ${suite}/fixture.c)
+    endforeach()
+endfunction()
+
+pio_suite(sim instructions fifo groups irq pins timing)
+if(PIO_SIM_PIO_VERSION GREATER 0)
+    pio_unit_test(test_pio_sim_v1 sim/v1.c sim/fixture.c)
+endif()
+pio_suite(asm encoding directives errors expressions)
+pio_suite(dma transfers control invariants sniffer)
+pio_unit_test(test_pio_conformance conformance/test_pio_conformance.c)
 
 target_compile_definitions(test_pio_programs PRIVATE
     TESTS_PIO_DIR="${CMAKE_CURRENT_SOURCE_DIR}/pio")
@@ -43,14 +59,14 @@ if(PIO_SIM_BUILD_FUZZERS)
     endforeach()
 endif()
 
+find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
 include(cmake/Pioasm.cmake)
 
 if(PIO_SIM_STRICT)
-    target_compile_definitions(test_pio_sim PRIVATE PIO_SIM_STRICT=1)
     add_executable(test_pio_strict test_pio_strict.c)
     target_link_libraries(test_pio_strict PRIVATE pio_sim)
     pio_sim_warnings(test_pio_strict)
-    foreach(index sm pin irq flag dma)
+    foreach(index sm pin irq flag dma acknowledge chain)
         add_test(NAME test_strict_${index} COMMAND test_pio_strict ${index})
     endforeach()
 endif()
@@ -60,4 +76,26 @@ target_link_libraries(pio_trace PRIVATE pio_sim)
 target_compile_definitions(pio_trace PRIVATE WAVE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/hardware/wave.pio")
 pio_sim_warnings(pio_trace)
 add_test(NAME test_hardware_trace_format COMMAND "${CMAKE_COMMAND}"
-    "-DTRACE=$<TARGET_FILE:pio_trace>" -P "${CMAKE_CURRENT_SOURCE_DIR}/hardware/CheckTrace.cmake")
+    "-DTRACE=$<TARGET_FILE:pio_trace>" "-DPLATFORM=${PIO_SIM_PLATFORM}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/hardware/CheckTrace.cmake")
+
+if(UNIX AND Python3_Interpreter_FOUND)
+    add_test(NAME test_hardware_uart_capture COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/hardware/test_capture.py"
+        "$<TARGET_FILE:pio_trace>" "${PIO_SIM_PLATFORM}")
+    set_tests_properties(test_hardware_uart_capture PROPERTIES TIMEOUT 20)
+endif()
+
+set(PIO_SIM_BOARD_CAPTURE "" CACHE FILEPATH "Optional Pico UART capture to check against this target")
+file(GLOB _captures CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/hardware/captures/${PIO_SIM_PLATFORM}/*.csv")
+if(PIO_SIM_BOARD_CAPTURE)
+    list(APPEND _captures "${PIO_SIM_BOARD_CAPTURE}")
+endif()
+list(REMOVE_DUPLICATES _captures)
+foreach(capture IN LISTS _captures)
+    # Keep dotted SDK versions in the test name.
+    get_filename_component(name "${capture}" NAME_WLE)
+    add_test(NAME board_${name} COMMAND pio_trace --board "${capture}")
+    set_tests_properties(board_${name} PROPERTIES LABELS hardware)
+endforeach()

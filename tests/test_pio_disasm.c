@@ -12,11 +12,19 @@ static void round_trip(uint16_t word, const pio_sm_config *config, const char *d
 {
     char text[64];
     TEST_ASSERT_TRUE(pio_sim_disassemble(word, config, text, sizeof(text)));
-    char src[256];
-    (void)snprintf(src, sizeof(src), ".program test\n%s%s\n", directives, text);
+    const char *fifo = "";
+#if PIO_SIM_HAS_RXFIFO_MOV
+    /* Indexed MOV and ordinary PUSH need different FIFO layouts. */
+    if ((word >> 13U) == PIO_OP_PUSHPULL && (word & PIO_MOV_RXFIFO_BIT) != 0U) {
+        fifo = ".fifo putget\n";
+    }
+#endif
+    char src[512];
+    (void)snprintf(src, sizeof(src), ".program test\n%s%s%s\n", fifo, directives, text);
     /* pioasm requires each jump target to lie inside the program. */
     uint8_t target = (word >> 13U) == PIO_OP_JMP ? (uint8_t)(word & 31U) : 0U;
-    const char nop[] = "nop\n";
+    /* A raw NOP also works when side-set is mandatory. */
+    const char nop[] = ".word 0xa042\n";
     const size_t width = sizeof(nop) - 1U;
     size_t used = strlen(src);
     TEST_ASSERT_TRUE(used + (width * target) < sizeof(src));
@@ -34,17 +42,14 @@ static void round_trip(uint16_t word, const pio_sm_config *config, const char *d
     TEST_ASSERT_EQUAL_HEX16_MESSAGE(word, p.insns[0], src);
 }
 
-static void test_all_instruction_words_round_trip(void)
+static void round_trip_all_words(const pio_sm_config *config, const char *directives)
 {
-#if PIO_SIM_HAS_RXFIFO_MOV
-    const char *directives = ".fifo putget\n";
-#else
-    const char *directives = "";
-#endif
     for (uint32_t word = 0; word <= UINT16_MAX; word++) {
-        round_trip((uint16_t)word, NULL, directives);
+        round_trip((uint16_t)word, config, directives);
     }
 }
+
+static void test_all_instruction_words_round_trip(void) { round_trip_all_words(NULL, ""); }
 
 static void test_side_set_and_delay_encoders(void)
 {
@@ -67,9 +72,7 @@ static void test_side_set_layouts(void)
             char directives[32];
             (void)snprintf(directives, sizeof(directives), ".side_set %u%s\n", total - opt,
                            opt ? " opt" : "");
-            for (uint16_t field = 0; field < 32; field++) {
-                round_trip((uint16_t)(pio_sim_encode_nop() | (field << 8U)), &c, directives);
-            }
+            round_trip_all_words(&c, directives);
         }
     }
 }

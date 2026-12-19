@@ -12,19 +12,41 @@ static bool fits(const pio_program_t *prog, uint8_t offset)
            prog->pio_version <= PIO_SIM_PIO_VERSION;
 }
 
-static uint16_t relocate(uint16_t word, uint8_t offset)
+static bool loadable(const pio_sim_t *pio, const pio_program_t *prog, uint8_t offset)
 {
-    if ((word >> 13U) != 0U) {
-        return word;
+    if (pio == NULL || !fits(prog, offset)) {
+        return false;
     }
-    return (uint16_t)((word & 0xFFE0U) | ((word + offset) & 31U));
+    uint8_t ranges = 3U; /* GPIO 0–31 */
+#if PIO_SIM_HAS_GPIO_BASE
+    if (pio->gpio_base != 0U) {
+        ranges = 6U; /* GPIO 16–47 */
+    }
+#endif
+    return (prog->used_gpio_ranges & ranges) == prog->used_gpio_ranges;
+}
+
+static uint16_t relocate(const pio_sim_t *pio, uint16_t word, uint8_t offset)
+{
+    if ((word >> 13U) == PIO_OP_JMP) {
+        return (uint16_t)((word & 0xFFE0U) | ((word + offset) & 31U));
+    }
+#if PIO_SIM_HAS_GPIO_BASE
+    /* Subtracting GPIOBASE modulo 32 toggles bit 4 for the upper window. */
+    if ((word >> 13U) == PIO_OP_WAIT && ((word >> 5U) & 3U) == PIO_WAIT_GPIO) {
+        return (uint16_t)(word ^ pio->gpio_base);
+    }
+#else
+    (void)pio;
+#endif
+    return word;
 }
 
 static void load(pio_sim_t *pio, const pio_program_t *prog, uint8_t offset)
 {
     uint16_t words[PIO_ASM_MAX_INSNS] = {0};
     for (uint8_t i = 0; i < prog->count; i++) {
-        words[i] = relocate(prog->insns[i], offset);
+        words[i] = relocate(pio, prog->insns[i], offset);
     }
     pio_sim_load(pio, offset, words, prog->count);
     pio->program_length[offset] = prog->count;
@@ -33,7 +55,7 @@ static void load(pio_sim_t *pio, const pio_program_t *prog, uint8_t offset)
 bool pio_sim_can_add_program_at_offset(const pio_sim_t *pio, const pio_program_t *prog,
                                        uint8_t offset)
 {
-    if (pio == NULL || !fits(prog, offset) || (prog->has_origin && prog->origin != offset)) {
+    if (!loadable(pio, prog, offset) || (prog->has_origin && prog->origin != offset)) {
         return false;
     }
     for (uint8_t i = 0; i < prog->count; i++) {
@@ -46,7 +68,7 @@ bool pio_sim_can_add_program_at_offset(const pio_sim_t *pio, const pio_program_t
 
 static int find_offset(const pio_sim_t *pio, const pio_program_t *prog)
 {
-    if (!fits(prog, 0)) {
+    if (!loadable(pio, prog, 0)) {
         return -1;
     }
     if (prog->has_origin) {
@@ -84,13 +106,26 @@ int pio_sim_add_program(pio_sim_t *pio, const pio_program_t *prog)
     return offset;
 }
 
+int pio_sim_add_program_and_init_sm(pio_sim_t *pio, uint8_t sm, const pio_program_t *prog)
+{
+    int offset = find_offset(pio, prog);
+    pio_sm_config config;
+    if (offset < 0 || !pio_asm_get_program_config(prog, (uint8_t)offset, &config) ||
+        !pio_sim_sm_try_init(pio, sm, (uint8_t)offset, &config)) {
+        return -1;
+    }
+    /* Placement is guaranteed. Leave even unused instruction words intact on failure. */
+    load(pio, prog, (uint8_t)offset);
+    return offset;
+}
+
 bool pio_sim_remove_program(pio_sim_t *pio, const pio_program_t *prog, uint8_t offset)
 {
-    if (pio == NULL || !fits(prog, offset) || pio->program_length[offset] != prog->count) {
+    if (!loadable(pio, prog, offset) || pio->program_length[offset] != prog->count) {
         return false;
     }
     for (uint8_t i = 0; i < prog->count; i++) {
-        if (pio->insn[offset + i] != relocate(prog->insns[i], offset)) {
+        if (pio->insn[offset + i] != relocate(pio, prog->insns[i], offset)) {
             return false;
         }
     }
@@ -119,7 +154,7 @@ static void apply_wrap_and_sideset(const pio_program_t *prog, uint8_t offset, pi
 
 bool pio_asm_load_program(pio_sim_t *pio, uint8_t sm, uint8_t offset, const pio_program_t *prog)
 {
-    if (pio == NULL || sm >= PIO_SIM_NUM_SM || !fits(prog, offset)) {
+    if (sm >= PIO_SIM_NUM_SM || !loadable(pio, prog, offset)) {
         return false;
     }
     load(pio, prog, offset);

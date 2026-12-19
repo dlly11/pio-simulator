@@ -62,8 +62,8 @@ int main(void)
 }
 ```
 
-`pio_asm_load_program` sets the PC, wrap and side-set. For a program with
-configuration directives or several programs sharing instruction memory, see
+`pio_asm_load_program` sets the PC, wrap and side-set. For configuration
+directives, RP2350 GPIO windows or shared instruction memory, see
 [assembling and loading](docs/assembler.md).
 
 ## Choose a simulation
@@ -71,7 +71,7 @@ configuration directives or several programs sharing instruction memory, see
 - Use `pio_sim_t` for one PIO block with four state machines, 32 instructions,
   GPIO, IRQs and FIFOs. Start with [the examples](examples/README.md).
 - Use `pio_chip_t` for all the chip's blocks, shared GPIO, clock tree and DMA.
-  `pio_chip_tick` steps every block, then services one DMA transfer.
+  `pio_chip_run_until_any` watches several blocks and DMA channels together.
 - Use `pio_sim_run_until` for breakpoints and `pio_sim_describe_stall` to
   explain why a machine stopped. Run `./build/examples/12_waveform trace.vcd`
   to capture a stalled transfer for a waveform viewer.
@@ -82,7 +82,8 @@ before comparing traces with hardware.
 
 ## Use the library
 
-Include `pio.h` for the public API. CMake propagates the selected PIO version.
+Include `pio.h` from C or C++. The public headers provide C linkage.
+CMake propagates the selected PIO version.
 
 ```cmake
 add_subdirectory(third_party/pio-simulator)
@@ -93,7 +94,7 @@ For an installed package, run `cmake --install build --prefix /path/to/prefix`,
 then configure your project with `-DCMAKE_PREFIX_PATH=/path/to/prefix`.
 
 ```cmake
-find_package(pio_sim 0.3 CONFIG REQUIRED)
+find_package(pio_sim 0.4 CONFIG REQUIRED)
 target_link_libraries(my_tests PRIVATE pio_sim::pio_sim)
 ```
 

@@ -9,6 +9,10 @@
 
 #include <stdio.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /** Caller-owned VCD writer. Keep the stream open until pio_vcd_end returns. */
 typedef struct {
     FILE *stream;                /**< Output opened by the caller. */
@@ -29,5 +33,9 @@ bool pio_vcd_write(pio_vcd_t *writer, const pio_sim_snapshot_t *sample);
 void pio_vcd_trace(const pio_sim_snapshot_t *sample, void *ctx);
 /** Flush the writer and report errors. The caller closes the stream. */
 bool pio_vcd_end(pio_vcd_t *writer);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

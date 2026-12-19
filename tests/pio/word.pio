@@ -3,3 +3,11 @@
     nop
 .word 0xe021
     nop
+
+.program mixed
+.word last
+.wrap_target
+public loop: nop
+last:
+.word 0xe021
+.wrap

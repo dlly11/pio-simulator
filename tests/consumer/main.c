@@ -14,10 +14,8 @@ int main(void)
         return 1;
     }
 
-    int offset = pio_sim_add_program(pio, &program);
-    pio_sm_config config;
-    if (offset != 30 || !pio_asm_get_program_config(&program, (uint8_t)offset, &config) ||
-        !pio_sim_sm_try_init(pio, 0, (uint8_t)offset, &config)) {
+    int offset = pio_sim_add_program_and_init_sm(pio, 0, &program);
+    if (offset != 30) {
         return 1;
     }
     pio_sm_config actual = pio_sim_sm_get_config(pio, 0);

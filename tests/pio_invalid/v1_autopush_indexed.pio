@@ -1,0 +1,4 @@
+.program bad
+.fifo putget
+.in 32 right auto 1
+in pins, 1

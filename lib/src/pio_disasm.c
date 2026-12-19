@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "pio_debug.h"
+#include "pio_operands.h"
 #include "pio_sim_internal.h"
 
 #include <stdio.h>
@@ -58,12 +59,15 @@ static bool format_fifo(char *base, uint8_t arg)
     return true;
 }
 
-static bool format_wait(char *base, uint8_t arg)
+static bool format_wait(char *base, uint8_t arg, uint8_t gpio_base)
 {
     uint8_t source = (arg >> 5U) & 3U;
     unsigned index = arg & 31U;
     if (source == PIO_WAIT_IRQ) {
         return format_irq(base, arg, true);
+    }
+    if (source == PIO_WAIT_GPIO) {
+        index += gpio_base;
     }
     if (source == PIO_WAIT_GPIO || source == PIO_WAIT_PIN) {
         (void)snprintf(base, BASE_LEN, "wait %u %s %u", (unsigned)arg >> 7U,
@@ -79,12 +83,9 @@ static bool format_wait(char *base, uint8_t arg)
     return false;
 }
 
-static bool format_mnemonic(char *base, uint16_t word)
+static bool format_mnemonic(char *base, uint16_t word, uint8_t gpio_base)
 {
     static const char *const cond[] = {"", "!x ", "x-- ", "!y ", "y-- ", "x!=y ", "pin ", "!osre "};
-    static const char *const src[] = {"pins", "x", "y", "null", NULL, "status", "isr", "osr"};
-    static const char *const out[] = {"pins", "x", "y", "null", "pindirs", "pc", "isr", "exec"};
-    static const char *const mov[] = {"pins", "x", "y", "pindirs", "exec", "pc", "isr", "osr"};
     static const char *const op[] = {"", "!", "::", NULL};
     uint8_t arg = (uint8_t)word;
     unsigned a = arg >> 5U;
@@ -94,36 +95,38 @@ static bool format_mnemonic(char *base, uint16_t word)
         (void)snprintf(base, BASE_LEN, "jmp %s%u", cond[a], b);
         break;
     case PIO_OP_WAIT:
-        return format_wait(base, arg);
+        return format_wait(base, arg, gpio_base);
     case PIO_OP_IN:
-        if (src[a] == NULL) {
+        if (pio_sources[a] == NULL) {
             return false;
         }
-        (void)snprintf(base, BASE_LEN, "in %s, %u", src[a], b == 0U ? 32U : b);
+        (void)snprintf(base, BASE_LEN, "in %s, %u", pio_sources[a],
+                       (unsigned)pio_decode_shift_count(arg));
         break;
     case PIO_OP_OUT:
-        (void)snprintf(base, BASE_LEN, "out %s, %u", out[a], b == 0U ? 32U : b);
+        (void)snprintf(base, BASE_LEN, "out %s, %u", pio_out_destinations[a],
+                       (unsigned)pio_decode_shift_count(arg));
         break;
     case PIO_OP_PUSHPULL:
         return format_fifo(base, arg);
     case PIO_OP_MOV:
-        if (src[b & 7U] == NULL || op[b >> 3U] == NULL ||
-            (!PIO_SIM_HAS_MOV_PINDIRS && a == PIO_MOV_DST_PINDIRS)) {
+        if (pio_sources[b & 7U] == NULL || op[b >> 3U] == NULL || pio_mov_destinations[a] == NULL) {
             return false;
         }
         if (arg == 0x42U) {
             (void)snprintf(base, BASE_LEN, "nop");
         } else {
-            (void)snprintf(base, BASE_LEN, "mov %s, %s%s", mov[a], op[b >> 3U], src[b & 7U]);
+            (void)snprintf(base, BASE_LEN, "mov %s, %s%s", pio_mov_destinations[a], op[b >> 3U],
+                           pio_sources[b & 7U]);
         }
         break;
     case PIO_OP_IRQ:
         return format_irq(base, arg, false);
     case PIO_OP_SET:
-        if (a > 2U && a != PIO_DST_PINDIRS) {
+        if (pio_set_destinations[a] == NULL) {
             return false;
         }
-        (void)snprintf(base, BASE_LEN, "set %s, %u", out[a], b);
+        (void)snprintf(base, BASE_LEN, "set %s, %u", pio_set_destinations[a], b);
         break;
     default:
         return false;
@@ -131,7 +134,8 @@ static bool format_mnemonic(char *base, uint16_t word)
     return true;
 }
 
-bool pio_sim_disassemble(uint16_t word, const pio_sm_config *config, char *text, size_t size)
+static bool disassemble(uint16_t word, const pio_sm_config *config, uint8_t gpio_base, char *text,
+                        size_t size)
 {
     if (text == NULL || size == 0U ||
         (config != NULL && (config->sideset_total_bits > 5U ||
@@ -141,7 +145,7 @@ bool pio_sim_disassemble(uint16_t word, const pio_sm_config *config, char *text,
     pio_side_delay_t ds = pio_decode_side_delay(config, (uint8_t)((word >> 8U) & 31U));
     char base[BASE_LEN];
     /* Preserve reserved bits and inactive optional side-set data on reassembly. */
-    if ((!ds.side_en && ds.side_val != 0U) || !format_mnemonic(base, word)) {
+    if ((!ds.side_en && ds.side_val != 0U) || !format_mnemonic(base, word, gpio_base)) {
         int len = snprintf(text, size, ".word 0x%04x", word);
         return len >= 0 && (size_t)len < size;
     }
@@ -155,4 +159,48 @@ bool pio_sim_disassemble(uint16_t word, const pio_sm_config *config, char *text,
     }
     int len = snprintf(text, size, "%s%s%s", base, side, delay);
     return len >= 0 && (size_t)len < size;
+}
+
+bool pio_sim_disassemble(uint16_t word, const pio_sm_config *config, char *text, size_t size)
+{
+    return disassemble(word, config, 0, text, size);
+}
+
+static const char *stall_description(pio_stall_t reason)
+{
+    switch (reason) {
+    case PIO_STALL_TX:
+        return "TX FIFO empty";
+    case PIO_STALL_RX:
+        return "RX FIFO full";
+    case PIO_STALL_REFILL:
+        return "waiting one clock for autopull";
+    case PIO_STALL_PIN:
+        return "waiting for pin level";
+    case PIO_STALL_IRQ:
+        return "waiting for IRQ flag";
+    case PIO_STALL_NONE:
+        return "running";
+    }
+    return "unknown stall";
+}
+
+bool pio_sim_describe_stall(const pio_sim_t *pio, uint8_t sm, char *text, size_t size)
+{
+    if (pio == NULL || sm >= PIO_SIM_NUM_SM || text == NULL || size == 0U) {
+        return false;
+    }
+    const pio_sm_t *s = &pio->sm[sm];
+    uint8_t gpio_base = 0;
+#if PIO_SIM_HAS_GPIO_BASE
+    gpio_base = pio_sim_get_gpio_base(pio);
+#endif
+    char insn[64];
+    if (!s->stalled || !disassemble(s->last_insn, &s->config, gpio_base, insn, sizeof(insn))) {
+        text[0] = '\0';
+        return false;
+    }
+    int n = snprintf(text, size, "SM%u PC %u (%s) %s", sm, s->last_pc, insn,
+                     stall_description(s->stall_reason));
+    return n >= 0 && (size_t)n < size;
 }

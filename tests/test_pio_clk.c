@@ -61,6 +61,16 @@ static void test_xosc_and_divider_validation(void)
 
 static void test_fractional_divider_hz(void)
 {
+    clk.clksys_div_frac = 1U << (PIO_SIM_CLK_SYS_DIV_FRAC_BITS - 1U);
+#if PIO_SIM_PIO_VERSION == 0
+    TEST_ASSERT_EQUAL_INT(PIO_CLK_ERR_DIV_RANGE, pio_clk_validate(&clk));
+    TEST_ASSERT_EQUAL_UINT64(0, pio_clk_sys_hz(&clk));
+    clk.clksys_div_frac = 0xffU;
+    TEST_ASSERT_EQUAL_INT(PIO_CLK_ERR_DIV_RANGE, pio_clk_validate(&clk));
+#else
+    TEST_ASSERT_EQUAL_INT(PIO_CLK_OK, pio_clk_validate(&clk));
+    TEST_ASSERT_EQUAL_UINT64(100000000, pio_clk_sys_hz(&clk));
+#endif
     /* Divide the PLL output by 2.5: frac = half of the frac range. */
     clk.clksys_div_int = 2;
 #if PIO_SIM_PIO_VERSION >= 1

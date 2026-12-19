@@ -12,6 +12,8 @@
 ;   F = ::(A & 3) >> 28 = ::2 >> 28  (the outer parens stop the reverse, = 4)
 .define E (::2 >> 27) & 0x1F
 .define F (::A & 3) >> 28
+.define G 1 + ::1 << 30
+.define PADDED 0b000000000000000000000000000000000000000011
 .program exprcov
 start:
     set x, (A & 0x0F)
@@ -21,6 +23,10 @@ start:
     set x, D
     set y, E
     set x, F
+    set x, (1- -1)
+    set x, G
+    set y, (3 * ::1 << 30)
+    set x, PADDED
     out pins, (8 >> 1)
     in pins, (1 << 2)
     jmp x!=y, (start + 1)

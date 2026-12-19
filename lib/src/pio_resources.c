@@ -61,12 +61,12 @@ bool pio_sim_sm_config_is_valid(const pio_sm_config *c)
     }
     uint8_t tx;
     uint8_t rx;
-    if (!pio_fifo_layout(c->fifo_join, &tx, &rx)) {
+    if (!pio_fifo_layout(c->fifo_join, &tx, &rx) ||
+        !pio_fifo_shift_valid(c->fifo_join, c->autopush)) {
         return false;
     }
 #if PIO_SIM_PIO_VERSION >= 1
-    if (c->status_sel > PIO_STATUS_IRQ_SET_NEXT ||
-        (c->fifo_join >= PIO_FIFO_JOIN_RX_PUT && c->autopush)) {
+    if (c->status_sel > PIO_STATUS_IRQ_SET_NEXT) {
         return false;
     }
     if (c->status_sel >= PIO_STATUS_IRQ_SET) {

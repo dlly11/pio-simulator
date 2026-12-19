@@ -21,15 +21,15 @@ Omit the filename to stream VCD to standard output.
 | --- | --- |
 | [01_blink](01_blink.c) | A two-instruction loop produces `11001100` on GPIO 0. |
 | [02_fifo_echo](02_fifo_echo.c) | A full FIFO applies backpressure without losing word order. |
-| [03_uart_tx](03_uart_tx.c) | Every clock of an 8N1 frame, including idle, start and stop. |
-| [04_ws2812](04_ws2812.c) | The pulse width and period of each bit in two pixels. |
+| [03_uart_tx](03_uart_tx.c) | Pad reset, GPIO routing, idle level and every clock of an 8N1 frame. |
+| [04_ws2812](04_ws2812.c) | Two pixels at 800 kbit/s, including pulse widths, bit periods and a 300 µs reset gap. |
 | [05_spi_dma](05_spi_dma.c) | Mode 0 clock edges and data from byte-wide DMA writes. |
 | [06_chip_bus](06_chip_bus.c) | A transfer between PIO0 and PIO1 through shared pads and DMA. |
 | [07_uart_rx](07_uart_rx.c) | Scheduled input produces a byte or a framing error. |
 | [08_i2c](08_i2c.c) | An open-drain device acknowledges one address and ignores another. |
 | [09_irq_sync](09_irq_sync.c) | Two programs share instruction memory and complete an IRQ handshake. |
-| [10_logic_analyser](10_logic_analyser.c) | DMA captures two pins and checks the sample sum. |
-| [11_rp2350](11_rp2350.c) | GPIO 40, indexed RX storage and an IRQ to the next PIO. Requires PIO v1. |
+| [10_logic_analyser](10_logic_analyser.c) | A DMA completion breakpoint stops capture after 16 samples. The sniffer checks their sum. |
+| [11_rp2350](11_rp2350.c) | GPIO 40 at window position 24, indexed RX storage and IRQ breakpoints on two PIO blocks. Requires PIO v1. |
 | [12_waveform](12_waveform.c) | Cycle traces include FIFO stalls and instruction delays. |
 | [13_unit_test](13_unit_test.c) | Three isolated bit-reversal tests use a bounded wait. |
 

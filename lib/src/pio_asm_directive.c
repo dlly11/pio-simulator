@@ -1,11 +1,17 @@
 /* SPDX-License-Identifier: MIT */
 #include "pio_asm_internal.h"
+#include "pio_sim_internal.h"
 
 #include <stdio.h>
 #include <string.h>
 
-static bool parse_side_set(pa_parse_state_t *ps, char *tok[], uint8_t nt, uint32_t bits)
+static bool parse_side_set(pa_parse_state_t *ps, char *tok[], uint8_t nt)
 {
+    uint32_t bits;
+    if (nt < 2U || !pa_resolve_value(ps->ctx, tok[1], &bits)) {
+        pa_set_error(ps->ctx, "bad .side_set");
+        return false;
+    }
     pio_program_t *out = ps->ctx->out;
     bool opt = false;
     bool pindirs = false;
@@ -24,6 +30,7 @@ static bool parse_side_set(pa_parse_state_t *ps, char *tok[], uint8_t nt, uint32
         pa_set_error(ps->ctx, "side-set count out of range (0..5)");
         return false;
     }
+    ps->ctx->has_side_set = true;
     out->sideset_bits = (uint8_t)(bits + (opt ? 1U : 0U));
     out->sideset_opt = opt;
     out->sideset_pindirs = pindirs;
@@ -83,40 +90,8 @@ static bool parse_version(asm_ctx_t *ctx, char *const tok[], uint8_t nt)
     return true;
 }
 
-/* `.fifo <txrx|tx|rx|txput|txget|putget>` → FIFO-join mode. */
-static bool parse_fifo_config(const char *t, pio_fifo_join_t *out)
-{
-    if (pa_ieq(t, "txrx")) {
-        *out = PIO_FIFO_JOIN_NONE;
-        return true;
-    }
-    if (pa_ieq(t, "tx")) {
-        *out = PIO_FIFO_JOIN_TX;
-        return true;
-    }
-    if (pa_ieq(t, "rx")) {
-        *out = PIO_FIFO_JOIN_RX;
-        return true;
-    }
-#if PIO_SIM_HAS_RXFIFO_MOV
-    if (pa_ieq(t, "putget")) {
-        *out = PIO_FIFO_JOIN_RX_PUTGET; /* both FJOIN_RX_PUT and FJOIN_RX_GET */
-        return true;
-    }
-    if (pa_ieq(t, "txput")) {
-        *out = PIO_FIFO_JOIN_RX_PUT;
-        return true;
-    }
-    if (pa_ieq(t, "txget")) {
-        *out = PIO_FIFO_JOIN_RX_GET;
-        return true;
-    }
-#endif
-    return false;
-}
-
 /* `.in/.out <count> [left|right] [auto|manual] [threshold]`. */
-static bool parse_shift_dir_cfg(pa_parse_state_t *ps, char *tok[], uint8_t nt, bool is_in)
+static bool parse_shift(pa_parse_state_t *ps, char *tok[], uint8_t nt, bool is_in)
 {
     uint32_t count = 0;
     if ((nt < 2U) || !pa_resolve_value(ps->ctx, tok[1], &count)) {
@@ -126,17 +101,11 @@ static bool parse_shift_dir_cfg(pa_parse_state_t *ps, char *tok[], uint8_t nt, b
         return false; /* pin count exceeds the 32-pin SM window */
     }
     if (is_in) {
-        /* pioasm: `.in` count must be exactly 32 on PIO v0, and 1..32 on v1
-         * (`.out` allows 0). Gate on the effective declared version. */
-        int eff =
-            (ps->ctx->out->pio_version >= 0) ? ps->ctx->out->pio_version : PIO_SIM_PIO_VERSION;
-        if (eff == 0) {
-            if (count != 32U) {
-                return false;
-            }
-        } else if (count == 0U) {
+        /* PIO v0 has a fixed 32-pin input window. Only .out allows zero. */
+        if (count == 0U || (pa_version(ps->ctx) == 0 && count != 32U)) {
             return false;
         }
+        ps->in_line = ps->ctx->line_no;
     }
     pio_shift_dir_t dir = PIO_SHIFT_RIGHT; /* pioasm default */
     bool autoshift = false;
@@ -205,31 +174,239 @@ static bool parse_mov_status(pa_parse_state_t *ps, char *tok[], uint8_t nt)
     return true;
 }
 
+static line_result_t declare_define(asm_ctx_t *ctx, char *tok[], uint8_t nt)
+{
+    uint8_t i = 1;
+    if (nt > 1U && (pa_ieq(tok[1], "public") || pa_ieq(tok[1], "*"))) {
+        i++;
+    } else if (nt > 1U && tok[1][0] == '*') {
+        tok[1]++;
+    }
+    if (nt < i + 2U) {
+        pa_set_error(ctx, "bad .define");
+        return LINE_ERROR;
+    }
+    const char *name = tok[i];
+    if (strlen(name) >= sizeof(ctx->defines[0].name)) {
+        pa_set_error(ctx, "define name too long");
+        return LINE_ERROR;
+    }
+    if (!pa_identifier(name)) {
+        pa_set_error(ctx, "invalid or reserved definition name");
+        return LINE_ERROR;
+    }
+    if (pa_find_define(ctx, name) != NULL) {
+        pa_set_error(ctx, "duplicate define");
+        return LINE_ERROR;
+    }
+    if (pa_find_label(ctx, name) >= 0) {
+        pa_set_error(ctx, "symbol already defined as a label");
+        return LINE_ERROR;
+    }
+    if (ctx->define_count >= MAX_DEFINES) {
+        pa_set_error(ctx, "too many .define symbols");
+        return LINE_ERROR;
+    }
+    define_t *d = &ctx->defines[ctx->define_count];
+    if (!pa_join_tokens(tok, (uint8_t)(i + 1U), nt, d->expr, sizeof(d->expr)) ||
+        !pa_parse_expression(ctx, d->expr, NULL)) {
+        pa_set_error(ctx, "bad .define");
+        return LINE_ERROR;
+    }
+    (void)snprintf(d->name, sizeof(d->name), "%s", name);
+    d->line = ctx->line_no;
+    ctx->define_count++;
+    return LINE_OK;
+}
+
+static line_result_t select_program(pa_parse_state_t *ps, char *tok[], uint8_t nt)
+{
+    if (ps->in_program) {
+        return LINE_DONE;
+    }
+    pio_program_t *out = ps->ctx->out;
+    if (nt != 2U || strlen(tok[1]) >= sizeof(out->name) || !pa_identifier(tok[1])) {
+        pa_set_error(ps->ctx, "invalid or missing program name");
+        return LINE_ERROR;
+    }
+    ps->seen_any_program = true;
+    ps->in_program = ps->name == NULL || strcmp(tok[1], ps->name) == 0;
+    if (ps->in_program && ps->pass == PA_CONFIG) {
+        (void)snprintf(out->name, sizeof(out->name), "%s", tok[1]);
+    }
+    return LINE_OK;
+}
+
+static line_result_t handle_word(pa_parse_state_t *ps, char *tok[], uint8_t nt)
+{
+    uint32_t word = 0;
+    if (ps->pass == PA_EMIT) {
+        if (nt != 2U || !pa_resolve_value(ps->ctx, tok[1], &word)) {
+            pa_set_error(ps->ctx, "bad .word");
+            return LINE_ERROR;
+        }
+        if (word > UINT16_MAX) {
+            pa_set_error(ps->ctx, ".word out of range (16-bit)");
+            return LINE_ERROR;
+        }
+    }
+    return pa_add_instruction(ps, (uint16_t)word);
+}
+
+static bool parse_wrap(pa_parse_state_t *ps, char *tok[], uint8_t nt)
+{
+    pio_program_t *out = ps->ctx->out;
+    if (nt != 1U) {
+        pa_set_error(ps->ctx, "wrap directive takes no operands");
+        return false;
+    }
+    if (pa_ieq(tok[0], ".wrap_target")) {
+        if (ps->wrap_target_line != 0) {
+            pa_set_error(ps->ctx, "duplicate .wrap_target");
+            return false;
+        }
+        ps->wrap_target_line = ps->ctx->line_no;
+        out->wrap_bottom = ps->idx;
+        return true;
+    }
+    if (ps->idx == 0U) {
+        pa_set_error(ps->ctx, ".wrap cannot be placed before the first instruction");
+        return false;
+    }
+    if (ps->seen_wrap) {
+        pa_set_error(ps->ctx, ".wrap was already specified");
+        return false;
+    }
+    ps->seen_wrap = true;
+    out->wrap_top = (uint8_t)(ps->idx - 1U);
+    return true;
+}
+
+static bool parse_origin(asm_ctx_t *ctx, char *tok[], uint8_t nt)
+{
+    uint32_t address;
+    if (nt != 2U || !pa_resolve_value(ctx, tok[1], &address)) {
+        pa_set_error(ctx, "bad .origin");
+        return false;
+    }
+    if (address >= PIO_SIM_INSN_COUNT) {
+        pa_set_error(ctx, ".origin out of range (0..31)");
+        return false;
+    }
+    ctx->out->has_origin = true;
+    ctx->out->origin = (uint8_t)address;
+    return true;
+}
+
+static bool parse_set_count(asm_ctx_t *ctx, char *tok[], uint8_t nt)
+{
+    uint32_t count;
+    if (nt != 2U || !pa_resolve_value(ctx, tok[1], &count)) {
+        pa_set_error(ctx, "bad .set");
+        return false;
+    }
+    if (count > 5U) {
+        pa_set_error(ctx, ".set pin count out of range (0..5)");
+        return false;
+    }
+    ctx->out->set_cfg.set = true;
+    ctx->out->set_cfg.count = (uint8_t)count;
+    return true;
+}
+
+static bool parse_fifo(asm_ctx_t *ctx, char *tok[], uint8_t nt)
+{
+    static const char *const names[] = {
+        [PIO_FIFO_JOIN_NONE] = "txrx",
+        [PIO_FIFO_JOIN_TX] = "tx",
+        [PIO_FIFO_JOIN_RX] = "rx",
+#if PIO_SIM_HAS_RXFIFO_MOV
+        [PIO_FIFO_JOIN_RX_PUT] = "txput",
+        [PIO_FIFO_JOIN_RX_GET] = "txget",
+        [PIO_FIFO_JOIN_RX_PUTGET] = "putget",
+#endif
+    };
+    int mode = nt == 2U ? pa_find_keyword(tok[1], names, sizeof(names) / sizeof(names[0])) : -1;
+    if (mode < 0) {
+        pa_set_error(ctx, "bad .fifo");
+        return false;
+    }
+    pio_fifo_join_t join = (pio_fifo_join_t)mode;
+#if PIO_SIM_HAS_RXFIFO_MOV
+    if (pio_fifo_is_indexed(join) && !pa_require_prog_version(ctx, 1, ".fifo putget/txput/txget")) {
+        return false;
+    }
+#endif
+    ctx->out->fifo_join = join;
+    ctx->out->has_fifo_join = true;
+    return true;
+}
+
+/* Of the configuration directives, only wrap markers and .clock_div may follow instructions. */
+static bool parse_config(pa_parse_state_t *ps, char *tok[], uint8_t nt)
+{
+    asm_ctx_t *ctx = ps->ctx;
+    const char *directive = tok[0];
+    if (pa_ieq(directive, ".wrap") || pa_ieq(directive, ".wrap_target")) {
+        return parse_wrap(ps, tok, nt);
+    }
+    if (pa_ieq(directive, ".clock_div")) {
+        if (nt != 2U || !parse_clock_div(tok[1], &ctx->out->clock_div)) {
+            pa_set_error(ctx, "bad .clock_div");
+            return false;
+        }
+        ctx->out->has_clock_div = true;
+        return true;
+    }
+    if (ps->idx != 0U) {
+        pa_set_error(ctx, "configuration directive must precede instructions");
+        return false;
+    }
+    if (pa_ieq(directive, ".side_set")) {
+        return parse_side_set(ps, tok, nt);
+    }
+    if (pa_ieq(directive, ".origin")) {
+        return parse_origin(ctx, tok, nt);
+    }
+    if (pa_ieq(directive, ".fifo")) {
+        return parse_fifo(ctx, tok, nt);
+    }
+    if (pa_ieq(directive, ".set")) {
+        return parse_set_count(ctx, tok, nt);
+    }
+    if (pa_ieq(directive, ".mov_status")) {
+        if (!parse_mov_status(ps, tok, nt)) {
+            pa_set_error(ctx, "bad .mov_status");
+            return false;
+        }
+        return true;
+    }
+    bool input = pa_ieq(directive, ".in");
+    if (input || pa_ieq(directive, ".out")) {
+        if (!parse_shift(ps, tok, nt, input)) {
+            pa_set_error(ctx, input ? "bad .in" : "bad .out");
+            return false;
+        }
+        return true;
+    }
+    pa_set_error(ctx, "unknown directive");
+    return false;
+}
+
 line_result_t pa_handle_directive(pa_parse_state_t *ps, const char *line)
 {
     pa_tokens_t tokens;
     if (!pa_tokenize(ps->ctx, line, &tokens)) {
         return LINE_ERROR;
     }
+    if (tokens.comma_at != 0U) {
+        pa_set_error(ps->ctx, "unexpected comma in directive");
+        return LINE_ERROR;
+    }
     char **tok = tokens.items;
     uint8_t nt = tokens.count;
-    pio_program_t *out = ps->ctx->out;
-
     if (pa_ieq(tok[0], ".program")) {
-        if (ps->seen_any_program && ps->in_program) {
-            return LINE_DONE; /* next program reached, so stop */
-        }
-        if (nt != 2U || strlen(tok[1]) >= sizeof(out->name) || !pa_identifier(tok[1])) {
-            pa_set_error(ps->ctx, "invalid or missing program name");
-            return LINE_ERROR;
-        }
-        ps->seen_any_program = true;
-        ps->in_program = ps->name == NULL || strcmp(tok[1], ps->name) == 0;
-        if (ps->in_program && ps->pass == 1) {
-            (void)snprintf(out->name, sizeof(out->name), "%s", tok[1]);
-        }
-        ps->idx = 0;
-        return LINE_OK;
+        return select_program(ps, tok, nt);
     }
     if (ps->seen_any_program && !ps->in_program) {
         return LINE_OK;
@@ -240,184 +417,49 @@ line_result_t pa_handle_directive(pa_parse_state_t *ps, const char *line)
             pa_set_error(ps->ctx, ".pio_version must precede instructions");
             return LINE_ERROR;
         }
-        if (ps->pass == 0 && !parse_version(ps->ctx, tok, nt)) {
+        if (ps->pass == PA_SCAN && !parse_version(ps->ctx, tok, nt)) {
             return LINE_ERROR;
         }
         return LINE_OK;
     }
     if (pa_ieq(tok[0], ".define")) {
-        if (ps->pass == 0) {
-            uint8_t ni = 1;
-            if (nt > 1U && (pa_ieq(tok[1], "public") || pa_ieq(tok[1], "*"))) {
-                ni = 2;
-            } else if (nt > 1U && tok[1][0] == '*') {
-                tok[1]++;
-            }
-            char expr[MAX_LINE];
-            if ((nt < (uint8_t)(ni + 2U)) ||
-                !pa_join_tokens(tok, (uint8_t)(ni + 1U), nt, expr, sizeof(expr))) {
-                pa_set_error(ps->ctx, "bad .define");
-                return LINE_ERROR;
-            }
-            if (strlen(tok[ni]) >= sizeof(ps->ctx->defines[0].name)) {
-                pa_set_error(ps->ctx, "define name too long");
-                return LINE_ERROR;
-            }
-            if (!pa_identifier(tok[ni])) {
-                pa_set_error(ps->ctx, "invalid or reserved definition name");
-                return LINE_ERROR;
-            }
-            if (pa_define_declared(ps->ctx, tok[ni])) {
-                pa_set_error(ps->ctx, "duplicate define");
-                return LINE_ERROR;
-            }
-            if (pa_find_label(ps->ctx, tok[ni]) >= 0) {
-                pa_set_error(ps->ctx, "symbol already defined as a label");
-                return LINE_ERROR;
-            }
-            if (!pa_declare_define(ps->ctx, tok[ni], expr, ps->ctx->line_no)) {
-                pa_set_error(ps->ctx, "too many .define symbols");
-                return LINE_ERROR;
-            }
-        }
-        return LINE_OK;
+        return ps->pass == PA_SCAN ? declare_define(ps->ctx, tok, nt) : LINE_OK;
     }
     if (!ps->in_program) {
         pa_set_error(ps->ctx, "directive outside a program");
         return LINE_ERROR;
     }
-    bool is_wrap = pa_ieq(tok[0], ".wrap") || pa_ieq(tok[0], ".wrap_target");
-    if (is_wrap && nt != 1U) {
-        pa_set_error(ps->ctx, "wrap directive takes no operands");
-        return LINE_ERROR;
+    if (pa_ieq(tok[0], ".word")) {
+        return handle_word(ps, tok, nt);
     }
-    if (ps->pass == 1 && ps->idx != 0 && !is_wrap && !pa_ieq(tok[0], ".word") &&
-        !pa_ieq(tok[0], ".lang_opt") && !pa_ieq(tok[0], ".clock_div")) {
-        pa_set_error(ps->ctx, "configuration directive must precede instructions");
-        return LINE_ERROR;
-    }
-    if (pa_ieq(tok[0], ".side_set")) {
-        if (ps->pass == 1) {
-            ps->ctx->has_side_set = true;
-            uint32_t bits = 0;
-            if ((nt < 2U) || !pa_resolve_value(ps->ctx, tok[1], &bits)) {
-                pa_set_error(ps->ctx, "bad .side_set");
-                return LINE_ERROR;
-            }
-            if (!parse_side_set(ps, tok, nt, bits)) {
-                return LINE_ERROR;
-            }
-        }
-    } else if (pa_ieq(tok[0], ".wrap_target")) {
-        if (ps->pass == 1) {
-            if (ps->seen_wrap_target) {
-                pa_set_error(ps->ctx, "duplicate .wrap_target");
-                return LINE_ERROR;
-            }
-            ps->seen_wrap_target = true;
-            out->wrap_bottom = ps->idx;
-        }
-    } else if (pa_ieq(tok[0], ".wrap")) {
-        if (ps->pass == 1) {
-            if (ps->idx == 0U) {
-                pa_set_error(ps->ctx, ".wrap cannot be placed before the first instruction");
-                return LINE_ERROR;
-            }
-            if (out->wrap_top != 0xFFU) {
-                pa_set_error(ps->ctx, ".wrap was already specified");
-                return LINE_ERROR;
-            }
-            out->wrap_top = (uint8_t)(ps->idx - 1U);
-        }
-    } else if (pa_ieq(tok[0], ".word")) {
-        /* Emits a raw instruction word, so it occupies a slot in every pass. The
-         * value is resolved only at emit time (pass 2), when all symbols are
-         * known, so .word may reference a forward label/define like operands. */
-        if (ps->idx >= PIO_ASM_MAX_INSNS) {
-            pa_set_error(ps->ctx, "program exceeds 32 instructions");
-            return LINE_ERROR;
-        }
-        if (ps->pass == 2) {
-            uint32_t w = 0;
-            if ((nt != 2U) || !pa_resolve_value(ps->ctx, tok[1], &w)) {
-                pa_set_error(ps->ctx, "bad .word");
-                return LINE_ERROR;
-            }
-            if (w > 0xFFFFU) {
-                pa_set_error(ps->ctx, ".word out of range (16-bit)");
-                return LINE_ERROR;
-            }
-            out->insns[ps->idx] = (uint16_t)w;
-        }
-        ps->idx++;
-    } else if (ps->pass != 1) {
-        /* Remaining directives are pass-1 metadata only. */
+    if (ps->pass != PA_CONFIG || pa_ieq(tok[0], ".lang_opt")) {
         return LINE_OK;
-    } else if (pa_ieq(tok[0], ".origin")) {
-        uint32_t v = 0;
-        if ((nt != 2U) || !pa_resolve_value(ps->ctx, tok[1], &v)) {
-            pa_set_error(ps->ctx, "bad .origin");
-            return LINE_ERROR;
-        }
-        if (v >= PIO_SIM_INSN_COUNT) {
-            pa_set_error(ps->ctx, ".origin out of range (0..31)");
-            return LINE_ERROR;
-        }
-        out->has_origin = true;
-        out->origin = (uint8_t)v;
-    } else if (pa_ieq(tok[0], ".clock_div")) {
-        double d = 0.0;
-        if ((nt != 2U) || !parse_clock_div(tok[1], &d)) {
-            pa_set_error(ps->ctx, "bad .clock_div");
-            return LINE_ERROR;
-        }
-        out->has_clock_div = true;
-        out->clock_div = d;
-    } else if (pa_ieq(tok[0], ".fifo")) {
-        if ((nt != 2U) || !parse_fifo_config(tok[1], &out->fifo_join)) {
-            pa_set_error(ps->ctx, "bad .fifo");
-            return LINE_ERROR;
-        }
-#if PIO_SIM_HAS_RXFIFO_MOV
-        if (((out->fifo_join == PIO_FIFO_JOIN_RX_PUT) || (out->fifo_join == PIO_FIFO_JOIN_RX_GET) ||
-             (out->fifo_join == PIO_FIFO_JOIN_RX_PUTGET)) &&
-            !pa_require_prog_version(ps->ctx, 1, ".fifo putget/txput/txget")) {
-            return LINE_ERROR;
-        }
-#endif
-        out->has_fifo_join = true;
-    } else if (pa_ieq(tok[0], ".mov_status")) {
-        if (!parse_mov_status(ps, tok, nt)) {
-            pa_set_error(ps->ctx, "bad .mov_status");
-            return LINE_ERROR;
-        }
-    } else if (pa_ieq(tok[0], ".in")) {
-        if (!parse_shift_dir_cfg(ps, tok, nt, true)) {
-            pa_set_error(ps->ctx, "bad .in");
-            return LINE_ERROR;
-        }
-    } else if (pa_ieq(tok[0], ".out")) {
-        if (!parse_shift_dir_cfg(ps, tok, nt, false)) {
-            pa_set_error(ps->ctx, "bad .out");
-            return LINE_ERROR;
-        }
-    } else if (pa_ieq(tok[0], ".set")) {
-        uint32_t v = 0;
-        if ((nt != 2U) || !pa_resolve_value(ps->ctx, tok[1], &v)) {
-            pa_set_error(ps->ctx, "bad .set");
-            return LINE_ERROR;
-        }
-        if (v > 5U) {
-            pa_set_error(ps->ctx, ".set pin count out of range (0..5)");
-            return LINE_ERROR;
-        }
-        out->set_cfg.set = true;
-        out->set_cfg.count = (uint8_t)v;
-    } else if (pa_ieq(tok[0], ".lang_opt")) {
-        /* Language-specific output option: parsed and ignored. */
-    } else {
-        pa_set_error(ps->ctx, "unknown directive");
-        return LINE_ERROR;
     }
-    return LINE_OK;
+    return parse_config(ps, tok, nt) ? LINE_OK : LINE_ERROR;
+}
+
+bool pa_finish_config(const pa_parse_state_t *ps)
+{
+    asm_ctx_t *ctx = ps->ctx;
+    pio_program_t *out = ctx->out;
+    /* Later .in and .fifo directives replace earlier settings. */
+    if (!pio_fifo_shift_valid(out->fifo_join, out->in_cfg.autoshift)) {
+        ctx->line_no = ps->in_line;
+        pa_set_error(ctx, "autopush is incompatible with indexed RX FIFO mode");
+        return false;
+    }
+    out->count = ps->idx;
+    if (out->count == 0U) {
+        pa_set_error(ctx, "no instructions found (check program name)");
+        return false;
+    }
+    if (!ps->seen_wrap) {
+        out->wrap_top = (uint8_t)(out->count - 1U);
+    }
+    if (out->wrap_bottom >= out->count) {
+        ctx->line_no = ps->wrap_target_line;
+        pa_set_error(ctx, ".wrap_target cannot be placed after the last instruction");
+        return false;
+    }
+    return true;
 }

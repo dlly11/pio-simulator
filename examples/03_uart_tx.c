@@ -25,8 +25,13 @@ int main(void)
 {
     pio_sim_t pio;
     pio_sim_init(&pio);
+    pio_sim_pads_reset_hw(&pio);
     CHECK(example_load(&pio, 0, source));
+    /* Latch the idle level before connecting the TX output to its pad. */
+    pio_sim_sm_exec(&pio, 0, pio_sim_encode_nop() | pio_sim_encode_sideset_opt(1, 1));
     pio_sim_sm_set_consecutive_pindirs(&pio, 0, TX, 1, true);
+    CHECK(pio_sim_gpio_init(&pio, TX));
+    CHECK(pio_sim_get_pin(&pio, TX));
     unsigned commits = 0;
     pio_sim_set_trace(&pio, count_commits, &commits);
     const uint8_t byte = 0x4B;

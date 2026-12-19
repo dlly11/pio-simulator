@@ -2,6 +2,9 @@
 #include "pio.h"
 #include "unity.h"
 
+#include <stdio.h>
+#include <string.h>
+
 static pio_sim_t pio;
 static pio_program_t program;
 
@@ -94,6 +97,51 @@ static void test_config_from_program(void)
     TEST_ASSERT_FALSE(pio_sim_sm_get_status_value(&pio, 0, NULL));
 }
 
+static void test_failed_install_preserves_machine_and_instruction_memory(void)
+{
+    /* The assembler accepts this STATUS_N, but neither target can use it. */
+    pio_program_t invalid;
+    TEST_ASSERT_TRUE(pio_asm_assemble(".program invalid\n.mov_status txfifo < 31\nmov x, status\n",
+                                      NULL, &invalid));
+    TEST_ASSERT_TRUE(pio_sim_sm_claim(&pio, 1));
+    TEST_ASSERT_EQUAL_INT(30, pio_sim_add_program(&pio, &program));
+    pio_sim_sm_set_pc(&pio, 1, 30);
+    pio_sim_sm_set_enabled(&pio, 1, true);
+    TEST_ASSERT_TRUE(pio_sim_sm_put(&pio, 1, 123));
+    uint16_t original = pio.insn[29];
+    for (unsigned i = 0; i <= PIO_SIM_INSN_COUNT; i++) {
+        TEST_ASSERT_EQUAL_INT(-1, pio_sim_add_program_and_init_sm(&pio, 1, &invalid));
+        TEST_ASSERT_TRUE(pio_sim_can_add_program_at_offset(&pio, &invalid, 29));
+    }
+    TEST_ASSERT_EQUAL_INT(-1, pio_sim_add_program_and_init_sm(&pio, PIO_SIM_NUM_SM, &program));
+    TEST_ASSERT_EQUAL_HEX16(original, pio.insn[29]);
+    TEST_ASSERT_TRUE(pio_sim_sm_is_enabled(&pio, 1));
+    TEST_ASSERT_EQUAL_UINT8(30, pio_sim_sm_get_pc(&pio, 1));
+    TEST_ASSERT_EQUAL_UINT8(1, pio_sim_sm_get_tx_fifo_level(&pio, 1));
+
+    TEST_ASSERT_EQUAL_INT(28, pio_sim_add_program_and_init_sm(&pio, 1, &program));
+    TEST_ASSERT_TRUE(pio_sim_sm_is_claimed(&pio, 1));
+    TEST_ASSERT_FALSE(pio_sim_sm_is_enabled(&pio, 1));
+    TEST_ASSERT_EQUAL_UINT8(28, pio_sim_sm_get_pc(&pio, 1));
+    TEST_ASSERT_TRUE(pio_sim_sm_is_tx_fifo_empty(&pio, 1));
+    TEST_ASSERT_TRUE(pio_sim_sm_get_config(&pio, 1).autopull);
+    TEST_ASSERT_EQUAL_HEX16(pio_sim_encode_jmp(PIO_COND_ALWAYS, 28), pio.insn[29]);
+    TEST_ASSERT_TRUE(pio_sim_remove_program(&pio, &program, 28));
+    TEST_ASSERT_TRUE(pio_sim_remove_program(&pio, &program, 30));
+}
+
+static void test_install_at_origin_does_not_overwrite_existing_program(void)
+{
+    program.has_origin = true;
+    program.origin = 0;
+    TEST_ASSERT_EQUAL_INT(0, pio_sim_add_program_and_init_sm(&pio, 0, &program));
+    TEST_ASSERT_FALSE(pio_sim_sm_is_claimed(&pio, 0));
+    pio_sim_sm_set_pc(&pio, 1, 7);
+    TEST_ASSERT_EQUAL_INT(-1, pio_sim_add_program_and_init_sm(&pio, 1, &program));
+    TEST_ASSERT_EQUAL_UINT8(7, pio_sim_sm_get_pc(&pio, 1));
+    TEST_ASSERT_TRUE(pio_sim_remove_program(&pio, &program, 0));
+}
+
 static void test_validation_precedes_side_effects(void)
 {
     pio_sm_config c = pio_get_default_sm_config();
@@ -140,6 +188,102 @@ static void test_read_null_keeps_queued_word(void)
     pio_sim_sm_exec(&pio, 0, pio_sim_encode_push(false, true));
     TEST_ASSERT_FALSE(pio_sim_sm_get(&pio, 0, NULL));
     TEST_ASSERT_EQUAL_UINT8(1, pio_sim_sm_get_rx_fifo_level(&pio, 0));
+}
+
+#if PIO_SIM_HAS_GPIO_BASE
+static void test_gpio_ranges_are_checked_before_loading(void)
+{
+    TEST_ASSERT_FALSE(pio_asm_assemble(".program p\nwait gpio 15\nwait gpio 32\n", NULL, &program));
+    TEST_ASSERT_FALSE(pio_asm_assemble(".program p\nwait gpio 47\nwait gpio 0\n", NULL, &program));
+    TEST_ASSERT_TRUE(
+        pio_asm_assemble(".program p\n.pio_version 1\nwait gpio 40\nwait 0 gpio 47 [3]\n"
+                         "wait pin 17\nwait irq 2\njmp 0\n",
+                         NULL, &program));
+    TEST_ASSERT_EQUAL_UINT8(4, program.used_gpio_ranges);
+    TEST_ASSERT_EQUAL_HEX16(0x2088, program.insns[0]);
+    TEST_ASSERT_FALSE(pio_sim_can_add_program(&pio, &program));
+    TEST_ASSERT_FALSE(pio_asm_load_program(&pio, 0, 3, &program));
+    TEST_ASSERT_FALSE(pio_sim_try_set_gpio_base(&pio, 8));
+    TEST_ASSERT_TRUE(pio_sim_try_set_gpio_base(&pio, 16));
+    TEST_ASSERT_EQUAL_INT(3, pio_sim_add_program_at_offset(&pio, &program, 3));
+    const uint16_t expected[] = {0x2098, 0x231f, 0x20b1, 0x20c2, 0x0003};
+    TEST_ASSERT_EQUAL_HEX16_ARRAY(expected, &pio.insn[3], 5);
+    TEST_ASSERT_FALSE(pio_sim_try_set_gpio_base(&pio, 0));
+    TEST_ASSERT_TRUE(pio_sim_remove_program(&pio, &program, 3));
+    TEST_ASSERT_TRUE(pio_asm_assemble(".program p\nwait gpio 2\n", NULL, &program));
+    TEST_ASSERT_FALSE(pio_sim_can_add_program_at_offset(&pio, &program, 3));
+    TEST_ASSERT_EQUAL_INT(-1, pio_sim_add_program(&pio, &program));
+    TEST_ASSERT_FALSE(pio_asm_load_program_at_origin(&pio, 0, &program));
+    TEST_ASSERT_TRUE(pio_sim_try_set_gpio_base(&pio, 0));
+    TEST_ASSERT_TRUE(pio_asm_load_program_at_origin(&pio, 0, &program));
+}
+#endif
+
+static void check_wait_gpio(unsigned base, unsigned pin, unsigned level)
+{
+    pio_sim_init(&pio);
+#if PIO_SIM_HAS_GPIO_BASE
+    TEST_ASSERT_TRUE(pio_sim_try_set_gpio_base(&pio, (uint8_t)base));
+#endif
+    char source[96];
+    (void)snprintf(source, sizeof(source), ".program p\nwait %u gpio %u [2]\nset x, 9\njmp 0\n",
+                   level, pin);
+    bool assembled = pio_asm_assemble(source, NULL, &program);
+    if (pin >= PIO_SIM_NUM_PINS) {
+        TEST_ASSERT_FALSE_MESSAGE(assembled, source);
+        return;
+    }
+    TEST_ASSERT_TRUE_MESSAGE(assembled, source);
+    TEST_ASSERT_EQUAL_UINT8(1U << (pin / 16U), program.used_gpio_ranges);
+    if (pin < base || pin >= base + PIO_SIM_PIN_WINDOW) {
+        TEST_ASSERT_FALSE(pio_asm_load_program(&pio, 0, 4, &program));
+        TEST_ASSERT_EQUAL_INT(-1, pio_sim_add_program_and_init_sm(&pio, 0, &program));
+        TEST_ASSERT_FALSE(pio_sim_can_add_program_at_offset(&pio, &program, 4));
+        return;
+    }
+
+    TEST_ASSERT_TRUE_MESSAGE(pio_asm_load_program(&pio, 0, 4, &program), source);
+    TEST_ASSERT_EQUAL_HEX16(0x2200U | (level << 7U) | (pin - base), pio.insn[4]);
+    TEST_ASSERT_EQUAL_HEX16(4, pio.insn[6]);
+    char text[128], expected[64];
+    TEST_ASSERT_TRUE(pio_sim_disassemble(pio.insn[4], NULL, text, sizeof(text)));
+    (void)snprintf(expected, sizeof(expected), "wait %u gpio %u [2]", level, pin - base);
+    TEST_ASSERT_EQUAL_STRING(expected, text);
+
+    /* Every other pin already satisfies the wait, including any possible alias. */
+    for (uint8_t i = 0; i < PIO_SIM_NUM_PINS; i++) {
+        pio_sim_set_pin(&pio, i, i == pin ? level == 0U : level != 0U);
+    }
+    pio_sim_sync_settle(&pio);
+    pio_sim_sm_set_enabled(&pio, 0, true);
+    pio_sim_run(&pio, 5);
+    TEST_ASSERT_TRUE_MESSAGE(pio_sim_sm_is_stalled(&pio, 0), source);
+    TEST_ASSERT_TRUE(pio_sim_describe_stall(&pio, 0, text, sizeof(text)));
+    (void)snprintf(expected, sizeof(expected), "wait %u gpio %u [2]", level, pin);
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(text, expected), text);
+    pio_sim_set_pin(&pio, (uint8_t)pin, level != 0U);
+    pio_sim_sync_settle(&pio);
+    pio_sim_run(&pio, 4);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(9, pio_sim_sm_get_x(&pio, 0), source);
+    pio_sim_sm_set_enabled(&pio, 0, false);
+    TEST_ASSERT_TRUE(pio_sim_remove_program(&pio, &program, 4));
+#if PIO_SIM_HAS_GPIO_BASE
+    if (base != 0U && pin < PIO_SIM_PIN_WINDOW) {
+        TEST_ASSERT_TRUE(pio_sim_try_set_gpio_base(&pio, 0));
+        TEST_ASSERT_EQUAL_INT(4, pio_sim_add_program_at_offset(&pio, &program, 4));
+        TEST_ASSERT_EQUAL_HEX16(0x2200U | (level << 7U) | pin, pio.insn[4]);
+    }
+#endif
+}
+
+static void test_wait_gpio_across_all_windows_and_polarities(void)
+{
+    for (unsigned base = 0; base + PIO_SIM_PIN_WINDOW <= PIO_SIM_NUM_PINS; base += 16U) {
+        for (unsigned pin = 0; pin < 50U; pin++) {
+            check_wait_gpio(base, pin, 0);
+            check_wait_gpio(base, pin, 1);
+        }
+    }
 }
 
 #if PIO_SIM_HAS_RXFIFO_MOV
@@ -198,6 +342,10 @@ int main(void)
     UNITY_BEGIN();
     RUN_TEST(test_pin_base_setters_preserve_counts);
     RUN_TEST(test_read_null_keeps_queued_word);
+#if PIO_SIM_HAS_GPIO_BASE
+    RUN_TEST(test_gpio_ranges_are_checked_before_loading);
+#endif
+    RUN_TEST(test_wait_gpio_across_all_windows_and_polarities);
 #if PIO_SIM_HAS_RXFIFO_MOV
     RUN_TEST(test_checked_rx_slot_access);
     RUN_TEST(test_checked_fifo_status_depth);
@@ -206,6 +354,8 @@ int main(void)
     RUN_TEST(test_relocation_and_reuse);
     RUN_TEST(test_fixed_origin_and_full_memory);
     RUN_TEST(test_config_from_program);
+    RUN_TEST(test_failed_install_preserves_machine_and_instruction_memory);
+    RUN_TEST(test_install_at_origin_does_not_overwrite_existing_program);
     RUN_TEST(test_validation_precedes_side_effects);
     return UNITY_END();
 }

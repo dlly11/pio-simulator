@@ -65,6 +65,37 @@ static void step_block(pio_sim_t *pio)
     }
 }
 
+typedef struct {
+    bool committed;
+    uint8_t pc;
+    uint16_t word;
+} trace_entry_t;
+
+static void dispatch_hooks(pio_sim_t *const *blocks, uint8_t count)
+{
+    /* A callback can execute a host instruction on any block before that
+     * machine has reported its clocked instruction. Save all commits first. */
+    trace_entry_t trace[PIO_SIM_NUM_PIO][PIO_SIM_NUM_SM];
+    for (uint8_t i = 0; i < count; i++) {
+        for (uint8_t s = 0; s < PIO_SIM_NUM_SM; s++) {
+            const pio_sm_t *sm = &blocks[i]->sm[s];
+            trace[i][s] = (trace_entry_t){sm->step == PIO_STEP_COMMIT, sm->last_pc, sm->last_insn};
+        }
+    }
+    for (uint8_t i = 0; i < count; i++) {
+        pio_sim_t *pio = blocks[i];
+        /* Read the hook and context live to honour replacement or detachment. */
+        for (uint8_t s = 0; s < PIO_SIM_NUM_SM && pio->on_insn != NULL; s++) {
+            if (trace[i][s].committed) {
+                pio->on_insn(pio, s, trace[i][s].pc, trace[i][s].word, pio->trace_ctx);
+            }
+        }
+        if (pio->on_tick != NULL) {
+            pio->on_tick(pio, pio->device_ctx);
+        }
+    }
+}
+
 /* All blocks read the previous clock's state. No SM can see another SM's
  * writes until the entire group has executed. */
 static void tick_blocks(pio_sim_t *const *blocks, uint8_t count, bool shared)
@@ -73,14 +104,17 @@ static void tick_blocks(pio_sim_t *const *blocks, uint8_t count, bool shared)
         if (blocks[i]->event_count != 0U) {
             pio_apply_events(blocks[i]);
         }
+        blocks[i]->inputs_applied = true;
         blocks[i]->ticking = true;
     }
     for (uint8_t i = 0; i < count; i++) {
         step_block(blocks[i]);
         pio_pads_sample(blocks[i]);
     }
+    bool have_hooks = false;
     for (uint8_t i = 0; i < count; i++) {
         pio_sim_t *pio = blocks[i];
+        have_hooks = have_hooks || pio->on_insn != NULL || pio->on_tick != NULL;
         pio->irq = (uint8_t)((pio->irq & ~pio->irq_clear) | pio->irq_set);
         pio->irq_set = 0;
         pio->irq_clear = 0;
@@ -90,25 +124,18 @@ static void tick_blocks(pio_sim_t *const *blocks, uint8_t count, bool shared)
             pio_pads_resolve(pio->pads);
         }
     }
-    for (uint8_t i = 0; i < count; i++) {
-        pio_sim_t *pio = blocks[i];
-        if (pio->on_insn != NULL) {
-            for (uint8_t s = 0; s < PIO_SIM_NUM_SM; s++) {
-                const pio_sm_t *sm = &pio->sm[s];
-                if (sm->step == PIO_STEP_COMMIT) {
-                    pio->on_insn(pio, s, sm->last_pc, sm->last_insn, pio->trace_ctx);
-                }
-            }
-        }
-        if (pio->on_tick != NULL) {
-            pio->on_tick(pio, pio->device_ctx);
-        }
+    if (have_hooks) {
+        dispatch_hooks(blocks, count);
     }
+    /* A cycle observer can read or schedule inputs on any block in the group. */
     for (uint8_t i = 0; i < count; i++) {
         if (!shared || i == 0U) {
             pio_pads_update_keeper(blocks[i]->pads);
         }
         blocks[i]->cycle++;
+        blocks[i]->inputs_applied = false;
+    }
+    for (uint8_t i = 0; i < count; i++) {
         if (blocks[i]->on_cycle != NULL) {
             pio_trace_cycle(blocks[i]);
         }

@@ -12,6 +12,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /** XOSC → PLL_SYS → clk_sys clock-tree configuration. */
 typedef struct {
     uint64_t xosc_hz;         /**< crystal frequency (typically 12 MHz) */
@@ -19,7 +23,7 @@ typedef struct {
     uint16_t pll_fbdiv;       /**< feedback divider, 16..320 */
     uint8_t pll_postdiv1;     /**< post divider 1, 1..7 */
     uint8_t pll_postdiv2;     /**< post divider 2, 1..7 */
-    uint32_t clksys_div_int;  /**< clk_sys integer divider (>= 1) */
+    uint32_t clksys_div_int;  /**< clk_sys divider ≥ 1. RP2040 requires 1 or ≥ 2. */
     uint32_t clksys_div_frac; /**< fractional part: /256ths (RP2040, 8-bit)
                                * or /65536ths (RP2350, 16-bit) */
     bool bypass_pll;          /**< clk_sys sourced from XOSC directly */
@@ -33,7 +37,7 @@ typedef enum {
     PIO_CLK_ERR_FBDIV_RANGE,   /**< fbdiv outside 16..320 */
     PIO_CLK_ERR_VCO_RANGE,     /**< VCO outside the per-chip min..1600 MHz */
     PIO_CLK_ERR_POSTDIV_RANGE, /**< postdiv1/2 outside 1..7 */
-    PIO_CLK_ERR_DIV_RANGE,     /**< clk_sys divider int 0 or frac too wide */
+    PIO_CLK_ERR_DIV_RANGE,     /**< Unsupported clk_sys divider. */
     PIO_CLK_ERR_SYS_RANGE,     /**< PLL_SYS output exceeds the clock generator limit. */
 } pio_clk_err_t;
 
@@ -64,5 +68,9 @@ uint64_t pio_clk_ticks_to_us(const pio_clk_tree_t *t, uint64_t ticks);
 uint64_t pio_clk_ns_to_ticks(const pio_clk_tree_t *t, uint64_t ns);
 /** Ticks needed to cover a microsecond duration, rounded up. */
 uint64_t pio_clk_us_to_ticks(const pio_clk_tree_t *t, uint64_t us);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* PIO_CLK_H */

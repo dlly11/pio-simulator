@@ -212,9 +212,25 @@ uint32_t pio_read_pins(const pio_sim_t *pio, uint8_t base, uint8_t count)
 }
 
 #if PIO_SIM_HAS_GPIO_BASE
+bool pio_sim_try_set_gpio_base(pio_sim_t *pio, uint8_t base)
+{
+    if (pio == NULL || (base != 0U && base != 16U)) {
+        return false;
+    }
+    if (base != pio->gpio_base) {
+        for (uint8_t i = 0; i < PIO_SIM_INSN_COUNT; i++) {
+            if (pio->program_length[i] != 0U) {
+                return false;
+            }
+        }
+        pio->gpio_base = base;
+    }
+    return true;
+}
+
 void pio_sim_set_gpio_base(pio_sim_t *pio, uint8_t base)
 {
-    pio->gpio_base = (base >= 16U) ? 16U : 0U; /* hardware allows only 0 or 16 */
+    (void)pio_sim_try_set_gpio_base(pio, (base >= 16U) ? 16U : 0U);
 }
 
 uint8_t pio_sim_get_gpio_base(const pio_sim_t *pio) { return pio->gpio_base; }

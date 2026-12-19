@@ -46,15 +46,12 @@ bool pio_fifo_layout(uint8_t join, uint8_t *tx, uint8_t *rx)
         *tx = 0;
         *rx = PIO_SIM_FIFO_MAX;
         return true;
-#if PIO_SIM_HAS_RXFIFO_MOV
-    case PIO_FIFO_JOIN_RX_PUT:
-    case PIO_FIFO_JOIN_RX_GET:
-    case PIO_FIFO_JOIN_RX_PUTGET:
+    default:
+        if (!pio_fifo_is_indexed(join)) {
+            return false;
+        }
         *rx = 0;
         return true;
-#endif
-    default:
-        return false;
     }
 }
 
@@ -109,7 +106,7 @@ void pio_sim_sm_clear_fifos(pio_sim_t *pio, uint8_t sm)
 bool pio_sim_sm_rxfifo_try_get(const pio_sim_t *pio, uint8_t sm, uint8_t index, uint32_t *word)
 {
     if (pio == NULL || sm >= PIO_SIM_NUM_SM || index >= PIO_SIM_FIFO_DEPTH || word == NULL ||
-        pio->sm[sm].config.fifo_join != PIO_FIFO_JOIN_RX_PUT) {
+        (pio_fifo_slot_access(pio->sm[sm].config.fifo_join) & PIO_SLOT_HOST_GET) == 0U) {
         return false;
     }
     *word = pio_sim_sm_rxfifo_get(pio, sm, index);
@@ -119,7 +116,7 @@ bool pio_sim_sm_rxfifo_try_get(const pio_sim_t *pio, uint8_t sm, uint8_t index, 
 bool pio_sim_sm_rxfifo_try_put(pio_sim_t *pio, uint8_t sm, uint8_t index, uint32_t word)
 {
     if (pio == NULL || sm >= PIO_SIM_NUM_SM || index >= PIO_SIM_FIFO_DEPTH ||
-        pio->sm[sm].config.fifo_join != PIO_FIFO_JOIN_RX_GET) {
+        (pio_fifo_slot_access(pio->sm[sm].config.fifo_join) & PIO_SLOT_HOST_PUT) == 0U) {
         return false;
     }
     pio_sim_sm_rxfifo_put(pio, sm, index, word);

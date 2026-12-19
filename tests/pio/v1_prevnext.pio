@@ -6,5 +6,7 @@
     irq next set 5
     wait 1 irq next 3
     wait 1 irq prev 2
+    wait 1 irq next, 3
+    wait irq prev, 2
     mov pindirs, x
     mov pindirs, null

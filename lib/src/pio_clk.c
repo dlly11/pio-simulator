@@ -44,6 +44,12 @@ pio_clk_err_t pio_clk_validate(const pio_clk_tree_t *t)
         (t->clksys_div_frac >> CLK_DIV_FRAC_BITS) != 0U) {
         return PIO_CLK_ERR_DIV_RANGE;
     }
+#if PIO_SIM_PIO_VERSION == 0
+    /* RP2040 §2.15.3.3: clk_sys divides by 1 or by at least 2. */
+    if (t->clksys_div_int == 1U && t->clksys_div_frac != 0U) {
+        return PIO_CLK_ERR_DIV_RANGE;
+    }
+#endif
     if (t->bypass_pll) {
         return PIO_CLK_OK; /* PLL parameters unused */
     }

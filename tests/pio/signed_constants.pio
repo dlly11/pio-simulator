@@ -1,0 +1,9 @@
+.program signed_constants
+.define NEG -6
+.define ALIAS NEG
+set x, ((NEG / 3) & 31)
+set y, ((-6 / 3) & 31)
+set x, ((ALIAS / 3) + 3)
+set y, ((12 / NEG) & 31)
+set x, ((NEG >> 30) & 31)
+set y, (((NEG >> 1) / 3) & 31)

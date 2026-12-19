@@ -17,8 +17,7 @@ void pa_set_error(asm_ctx_t *ctx, const char *msg)
 /* A v1 build can still assemble a program declared for v0. */
 bool pa_require_prog_version(asm_ctx_t *ctx, int need, const char *what)
 {
-    int eff = (ctx->out->pio_version >= 0) ? ctx->out->pio_version : PIO_SIM_PIO_VERSION;
-    if (eff < need) {
+    if (pa_version(ctx) < need) {
         char msg[PIO_ASM_ERR_LEN];
         (void)snprintf(msg, sizeof msg, "PIO version %d is required for %s", need, what);
         pa_set_error(ctx, msg);
@@ -27,6 +26,7 @@ bool pa_require_prog_version(asm_ctx_t *ctx, int need, const char *what)
     return true;
 }
 #endif
+
 /* Both PUBLIC and * export a label. Whitespace is already normalised. */
 static char *strip_public(char *line)
 {
@@ -44,72 +44,73 @@ static char *strip_public(char *line)
     return line;
 }
 
-static bool handle_label(pa_parse_state_t *ps, char **line_io)
+static void declare_label(pa_parse_state_t *ps, const char *name, bool is_public)
 {
-    char *orig = *line_io;
-    char *line = strip_public(orig);
-    bool is_public = (line != orig);
-    *line_io = line;
+    asm_ctx_t *ctx = ps->ctx;
+    if (ctx->label_count >= MAX_LABELS) {
+        pa_set_error(ctx, "too many labels");
+    } else if (strlen(name) >= PIO_ASM_NAME_LEN) {
+        pa_set_error(ctx, "label name too long");
+    } else if (!pa_identifier(name)) {
+        pa_set_error(ctx, "invalid or reserved label");
+    } else if (pa_find_label(ctx, name) >= 0) {
+        pa_set_error(ctx, "duplicate label");
+    } else if (pa_find_define(ctx, name) != NULL) {
+        pa_set_error(ctx, "symbol already defined as a define");
+    } else {
+        label_t *label = &ctx->labels[ctx->label_count++];
+        (void)snprintf(label->name, sizeof(label->name), "%s", name);
+        label->index = ps->idx;
+        label->is_public = is_public;
+    }
+}
 
-    char *colon = strchr(line, ':');
+/* Skip a label prefix without mistaking the bit-reversal operator for a colon. */
+static char *skip_label(pa_parse_state_t *ps, char *line)
+{
+    char *name = strip_public(line);
+    bool is_public = name != line;
+    char *colon = strchr(name, ':');
     if (colon == NULL || colon[1] == ':') {
         if (is_public) {
             pa_set_error(ps->ctx, "expected public label");
         }
-        return false;
+        return line;
     }
-    size_t namelen = (size_t)(colon - line);
-    if (namelen > 0 && line[namelen - 1U] == ' ') {
-        namelen--;
+    if (ps->pass == PA_SCAN) {
+        char *end = (colon > name && colon[-1] == ' ') ? colon - 1 : colon;
+        *end = '\0';
+        declare_label(ps, name, is_public);
     }
-    asm_ctx_t *ctx = ps->ctx;
-    if (ps->pass == 0) {
-        if (ctx->label_count >= MAX_LABELS) {
-            pa_set_error(ctx, "too many labels");
-        } else if (namelen >= sizeof(ctx->labels[0].name)) {
-            pa_set_error(ctx, "label name too long");
-        } else {
-            char *slot = ctx->labels[ctx->label_count].name;
-            (void)memcpy(slot, line, namelen);
-            slot[namelen] = '\0';
-            if (!pa_identifier(slot)) {
-                pa_set_error(ctx, "invalid or reserved label");
-            } else if (pa_find_label(ctx, slot) >= 0) {
-                pa_set_error(ctx, "duplicate label"); /* pioasm errors; don't shadow */
-            } else if (pa_define_declared(ctx, slot)) {
-                pa_set_error(ctx, "symbol already defined as a define");
-            } else {
-                ctx->labels[ctx->label_count].index = ps->idx;
-                ctx->labels[ctx->label_count].is_public = is_public;
-                ctx->label_count++;
-            }
-        }
-    }
-    char *rest = &colon[1];
-    while ((*rest == ' ') || (*rest == '\t')) {
-        rest++;
-    }
-    *line_io = rest;
-    return *rest == '\0';
+    char *rest = colon + 1;
+    return rest + strspn(rest, " \t");
 }
 
-static line_result_t handle_instruction(pa_parse_state_t *ps, const char *line)
+/* Mnemonics and .word occupy one slot in every pass. Earlier passes only
+ * need the index, so the value may still reference a forward label. */
+line_result_t pa_add_instruction(pa_parse_state_t *ps, uint16_t word)
 {
     if (ps->idx >= PIO_ASM_MAX_INSNS) {
         pa_set_error(ps->ctx, "program exceeds 32 instructions");
         return LINE_ERROR;
     }
-    if (ps->pass == 2) {
-        pa_tokens_t tokens;
-        uint16_t insn = 0;
-        if (!pa_tokenize(ps->ctx, line, &tokens) ||
-            !pa_assemble_insn(ps->ctx, tokens.items, tokens.count, &insn)) {
-            return LINE_ERROR;
-        }
-        ps->ctx->out->insns[ps->idx] = insn;
+    if (ps->pass == PA_EMIT) {
+        ps->ctx->out->insns[ps->idx] = word;
     }
     ps->idx++;
     return LINE_OK;
+}
+
+static line_result_t handle_instruction(pa_parse_state_t *ps, const char *line)
+{
+    uint16_t word = 0;
+    if (ps->pass == PA_EMIT) {
+        pa_tokens_t tokens;
+        if (!pa_tokenize(ps->ctx, line, &tokens) || !pa_assemble_insn(ps->ctx, &tokens, &word)) {
+            return LINE_ERROR;
+        }
+    }
+    return pa_add_instruction(ps, word);
 }
 
 /* Process one cleaned, non-empty line. */
@@ -139,45 +140,39 @@ static line_result_t process_line(pa_parse_state_t *ps, char *line)
     if (!ps->in_program) {
         return LINE_OK;
     }
-    bool label_only = handle_label(ps, &line);
+    line = skip_label(ps, line);
     if (!ps->ctx->out->ok) {
-        return LINE_ERROR; /* label table overflow / name too long */
+        return LINE_ERROR;
     }
-    if (label_only) {
-        return LINE_OK; /* label-only line */
-    }
-    return handle_instruction(ps, line);
+    return *line == '\0' ? LINE_OK : handle_instruction(ps, line);
 }
 
 /* Run one pass over the source. Returns false (with error set) on failure. */
-static bool run_pass(pa_parse_state_t *ps, const char *src)
+static bool run_pass(asm_ctx_t *ctx, const char *src, const char *name, pa_pass_t pass)
 {
-    ps->in_program = false;
-    ps->in_verbatim = false;
-    ps->in_block_comment = false;
-    ps->seen_any_program = false;
-    ps->idx = 0;
-    ps->ctx->line_no = 0;
+    pa_parse_state_t ps = {.ctx = ctx, .name = name, .pass = pass};
+    ctx->line_no = 0;
     const char *cursor = src;
-    while (*cursor != '\0') {
+    line_result_t result = LINE_OK;
+    while (*cursor != '\0' && result == LINE_OK) {
         char line[MAX_LINE];
-        ps->ctx->line_no++;
-        if (!pa_read_line(ps, &cursor, line)) {
+        ctx->line_no++;
+        if (!pa_read_line(&ps, &cursor, line)) {
             return false;
         }
-        if (*line == '\0') {
-            continue;
-        }
-        line_result_t r = process_line(ps, line);
-        if (r != LINE_OK) {
-            return r == LINE_DONE;
+        if (*line != '\0') {
+            result = process_line(&ps, line);
         }
     }
-    if (ps->in_verbatim || ps->in_block_comment) {
-        pa_set_error(ps->ctx, "unterminated code block or comment");
+    if (result == LINE_ERROR) {
         return false;
     }
-    return true;
+    /* A block comment on the next .program line belongs to that program. */
+    if (result != LINE_DONE && (ps.in_verbatim || ps.in_block_comment)) {
+        pa_set_error(ctx, "unterminated code block or comment");
+        return false;
+    }
+    return pass != PA_CONFIG || pa_finish_config(&ps);
 }
 
 bool pio_asm_assemble(const char *src, const char *name, pio_program_t *out)
@@ -191,44 +186,11 @@ bool pio_asm_assemble(const char *src, const char *name, pio_program_t *out)
         return false;
     }
     out->ok = true;
-    out->wrap_bottom = 0;
-    out->wrap_top = 0xFF;  /* sentinel: .wrap not yet seen */
     out->pio_version = -1; /* unset */
 
-    asm_ctx_t ctx;
-    (void)memset(&ctx, 0, sizeof(ctx));
-    ctx.out = out;
-
-    pa_parse_state_t ps = {.ctx = &ctx, .name = name, .pass = 0};
-
-    /* Collect names and the target version before resolving forward references. */
-    if (!run_pass(&ps, src)) {
-        return false;
-    }
-
-    /* Resolve configuration before encoding instructions. */
-    ps.pass = 1;
-    if (!run_pass(&ps, src)) {
-        return false;
-    }
-    out->count = ps.idx;
-    if (out->wrap_top == 0xFFU) {
-        out->wrap_top = (ps.idx > 0U) ? (uint8_t)(ps.idx - 1U) : 0U;
-    }
-    if (ps.idx == 0U) {
-        pa_set_error(&ctx, "no instructions found (check program name)");
-        return false;
-    }
-    /* `.wrap_target` sets wrap_bottom to the index at its position; == count means
-     * it followed the last instruction, which pioasm rejects at assemble time. */
-    if (out->wrap_bottom >= out->count) {
-        pa_set_error(&ctx, ".wrap_target cannot be placed after the last instruction");
-        return false;
-    }
-
-    /* Pass 2 (emit): encode instruction words. */
-    ps.pass = 2;
-    if (!run_pass(&ps, src)) {
+    asm_ctx_t ctx = {.out = out};
+    if (!run_pass(&ctx, src, name, PA_SCAN) || !run_pass(&ctx, src, name, PA_CONFIG) ||
+        !run_pass(&ctx, src, name, PA_EMIT)) {
         return false;
     }
 

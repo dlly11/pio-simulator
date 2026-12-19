@@ -12,6 +12,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /** Encode up to 31 delay cycles. Reserve the upper field bits for side-set. */
 uint16_t pio_sim_encode_delay(uint8_t cycles);
 /** Encode 1 to 5 mandatory side-set data bits. An invalid width returns zero. */
@@ -54,8 +58,8 @@ uint16_t pio_sim_encode_irq(bool clear, bool wait, uint8_t index);
 /** IRQ with the index made SM-relative (the `rel` form): the low two bits of
  * `index` have the SM number added (mod 4) at execution time. */
 uint16_t pio_sim_encode_irq_rel(bool clear, bool wait, uint8_t index);
-/** Encode a WAIT for `polarity` on `source` (GPIO/PIN/IRQ) at `index` (SDK
- * pio_encode_wait_gpio / _wait_pin / _wait_irq). */
+/** Encode a raw WAIT for `polarity` on `source` (GPIO/PIN/IRQ) at `index`.
+ * For GPIO, pass a position in the block's 32-pin window. */
 uint16_t pio_sim_encode_wait(uint8_t polarity, uint8_t source, uint8_t index);
 /** WAIT on an SM-relative IRQ index (`wait <pol> irq <index> rel`). */
 uint16_t pio_sim_encode_wait_irq_rel(uint8_t polarity, uint8_t index);
@@ -157,5 +161,9 @@ uint16_t pio_sim_encode_nop(void);
 #define PIO_MOV_NONE 0U    /**< Copy the source. */
 #define PIO_MOV_INVERT 1U  /**< Invert every bit. */
 #define PIO_MOV_REVERSE 2U /**< Reverse the order of all 32 bits. */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* PIO_ENCODE_H */

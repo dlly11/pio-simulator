@@ -69,10 +69,27 @@ static uint32_t read_source(const pio_sim_t *pio, const pio_sm_t *sm, uint8_t sr
 }
 
 /* ── Per-instruction handlers ──────────────────────────────────────────────── */
-/* Each returns true if the instruction stalled (must be retried). */
 
-static bool exec_jmp(const pio_sim_t *pio, pio_sm_t *sm, uint8_t operand, uint8_t *next_pc,
-                     bool *set_pc)
+/* A zero result commits with ordinary PC and delay handling. */
+typedef struct {
+    pio_stall_t stall;
+    bool writes_pc;
+    uint8_t pc;
+    uint8_t delay;
+} exec_result_t;
+
+static exec_result_t write_pc(uint32_t value)
+{
+    return (exec_result_t){.writes_pc = true, .pc = (uint8_t)(value & 0x1FU)};
+}
+
+static void queue_exec(pio_sm_t *sm, uint16_t word)
+{
+    sm->exec_pending = true;
+    sm->exec_insn = word;
+}
+
+static exec_result_t exec_jmp(const pio_sim_t *pio, pio_sm_t *sm, uint8_t operand)
 {
     uint8_t cond = (uint8_t)((operand >> 5U) & 7U);
     uint8_t addr = (uint8_t)(operand & 0x1FU);
@@ -107,11 +124,7 @@ static bool exec_jmp(const pio_sim_t *pio, pio_sm_t *sm, uint8_t operand, uint8_
     default:
         break;
     }
-    if (take) {
-        *set_pc = true;
-        *next_pc = addr;
-    }
-    return false;
+    return (exec_result_t){.writes_pc = take, .pc = addr};
 }
 
 typedef enum {
@@ -176,58 +189,61 @@ static pio_sim_t *irq_target_block(pio_sim_t *pio, irq_block_sel_t sel)
     }
 }
 
-static bool exec_wait(pio_sim_t *pio, uint8_t sm_idx, uint8_t operand)
+static pio_stall_t exec_wait(pio_sim_t *pio, uint8_t sm_idx, uint8_t operand)
 {
     const pio_sm_t *sm = &pio->sm[sm_idx];
-    uint8_t pol = (uint8_t)((operand >> 7U) & 1U);
+    bool polarity = (operand & 0x80U) != 0U;
     uint8_t source = (uint8_t)((operand >> 5U) & 3U);
     uint8_t index = (uint8_t)(operand & 0x1FU);
     bool met = false;
     if (source == PIO_WAIT_GPIO) {
-        met = (pio_input_level(pio, index) ? 1U : 0U) == pol;
+        met = pio_input_level(pio, index) == polarity;
     } else if (source == PIO_WAIT_PIN) {
         uint8_t pin = (uint8_t)(sm->config.in_base + index);
         /* A pin at/above IN_COUNT is masked to 0 (RP2350); in_count defaults to 32
          * (index is ≤ 31), so this never masks on RP2040. */
-        uint8_t lvl = (index < sm->config.in_count) && pio_input_level(pio, pin) ? 1U : 0U;
-        met = lvl == pol;
+        bool level = index < sm->config.in_count && pio_input_level(pio, pin);
+        met = level == polarity;
     } else if (source == PIO_WAIT_IRQ) {
         irq_target_t t = resolve_irq_target(sm_idx, index);
         pio_sim_t *blk = irq_target_block(pio, t.block);
-        if (blk == NULL) {
-            met = false; /* unlinked neighbouring-PIO IRQ: never satisfied */
-        } else {
-            met = (pio_sim_irq_get(blk, t.index) ? 1U : 0U) == pol;
-            if (met && (pol == 1U)) {
-                pio_irq_write(blk, t.index, false); /* WAIT 1 IRQ clears the flag */
-            }
+        if (blk == NULL || pio_sim_irq_get(blk, t.index) != polarity) {
+            return PIO_STALL_IRQ;
         }
+        if (polarity) {
+            pio_irq_write(blk, t.index, false); /* WAIT 1 IRQ clears the flag */
+        }
+        return PIO_STALL_NONE;
 #if PIO_SIM_HAS_WAIT_JMPPIN
     } else if (source == PIO_WAIT_JMPPIN) {
         /* RP2350: wait on the JMP pin plus the index offset. */
         uint8_t pin = (uint8_t)(sm->config.jmp_pin + index);
-        met = (pio_input_level(pio, pin) ? 1U : 0U) == pol;
+        met = pio_input_level(pio, pin) == polarity;
 #endif
     } else {
         /* Unknown wait source: leave met unchanged. */
     }
-    return !met;
+    return met ? PIO_STALL_NONE : PIO_STALL_PIN;
 }
 
-static bool exec_in(pio_sim_t *pio, uint8_t sm_idx, uint8_t operand)
+/* Both shift counters saturate at 32 until the register is reloaded. */
+static uint8_t advance_shift_count(uint8_t current, uint8_t count)
+{
+    unsigned next = (unsigned)current + count;
+    return next > 32U ? 32U : (uint8_t)next;
+}
+
+static pio_stall_t exec_in(pio_sim_t *pio, uint8_t sm_idx, uint8_t operand)
 {
     pio_sm_t *sm = &pio->sm[sm_idx];
     uint8_t src = (uint8_t)((operand >> 5U) & 7U);
-    uint8_t count = (uint8_t)(operand & 0x1FU);
-    if (count == 0U) {
-        count = 32;
-    }
+    uint8_t count = pio_decode_shift_count(operand);
+    uint8_t next_count = advance_shift_count(sm->isr_count, count);
     /* Check space before shifting so a stalled retry samples only once. */
-    bool will_autopush = sm->config.autopush &&
-                         (((uint32_t)sm->isr_count + (uint32_t)count) >= sm->config.push_thresh);
+    bool will_autopush = sm->config.autopush && next_count >= sm->config.push_thresh;
     if (will_autopush && pio_sim_sm_is_rx_fifo_full(pio, sm_idx)) {
         sm->fdebug |= PIO_FDEBUG_RXSTALL;
-        return true;
+        return PIO_STALL_RX;
     }
     uint32_t data = read_source(pio, sm, src) & mask_n(count);
     if (sm->config.in_dir == PIO_SHIFT_RIGHT) {
@@ -235,18 +251,15 @@ static bool exec_in(pio_sim_t *pio, uint8_t sm_idx, uint8_t operand)
     } else {
         sm->isr = (count >= 32U) ? data : ((sm->isr << count) | data);
     }
-    sm->isr_count = (uint8_t)(sm->isr_count + count);
-    if (sm->isr_count > 32U) {
-        sm->isr_count = 32;
-    }
-    if (sm->config.autopush && (sm->isr_count >= sm->config.push_thresh)) {
+    sm->isr_count = next_count;
+    if (will_autopush) {
         (void)pio_isr_drain(sm); /* RX has space (checked above): push cannot fail */
     }
-    return false;
+    return PIO_STALL_NONE;
 }
 
-static void out_store(pio_sim_t *pio, pio_sm_t *sm, uint8_t dest, uint32_t val, uint8_t count,
-                      uint8_t *next_pc, bool *set_pc)
+static exec_result_t out_store(pio_sim_t *pio, pio_sm_t *sm, uint8_t dest, uint32_t val,
+                               uint8_t count)
 {
     switch (dest) {
     case PIO_OUT_DST_PINS: {
@@ -269,36 +282,37 @@ static void out_store(pio_sim_t *pio, pio_sm_t *sm, uint8_t dest, uint32_t val, 
         pio_pads_write(pio, sm, sm->config.out_base, sm->config.out_count, val, true, false);
         break;
     case PIO_OUT_DST_PC:
-        *set_pc = true;
-        *next_pc = (uint8_t)(val & 0x1FU);
-        break;
+        return write_pc(val);
     case PIO_OUT_DST_ISR:
         sm->isr = val;
         sm->isr_count = count;
         break;
     case PIO_OUT_DST_EXEC:
-        sm->exec_pending = true;
-        sm->exec_insn = (uint16_t)val;
+        queue_exec(sm, (uint16_t)val);
         break;
     case PIO_OUT_DST_NULL:
     default:
         break;
     }
+    return (exec_result_t){0};
 }
 
-static bool exec_out(pio_sim_t *pio, pio_sm_t *sm, uint8_t operand, uint8_t *next_pc, bool *set_pc)
+static bool autopull_due(const pio_sm_t *sm)
+{
+    return sm->config.autopull && sm->osr_count >= sm->config.pull_thresh;
+}
+
+static exec_result_t exec_out(pio_sim_t *pio, pio_sm_t *sm, uint8_t operand)
 {
     uint8_t dest = (uint8_t)((operand >> 5U) & 7U);
-    uint8_t count = (uint8_t)(operand & 0x1FU);
-    if (count == 0U) {
-        count = 32;
-    }
-    if (sm->config.autopull && (sm->osr_count >= sm->config.pull_thresh)) {
+    uint8_t count = pio_decode_shift_count(operand);
+    if (autopull_due(sm)) {
         /* RP2040 3.5.4.2: an empty OSR can fill or shift this cycle, never both. */
-        if (!pio_osr_refill(sm)) {
-            sm->fdebug |= PIO_FDEBUG_TXSTALL;
+        if (pio_osr_refill(sm)) {
+            return (exec_result_t){.stall = PIO_STALL_REFILL};
         }
-        return true;
+        sm->fdebug |= PIO_FDEBUG_TXSTALL;
+        return (exec_result_t){.stall = PIO_STALL_TX};
     }
     uint32_t out_val;
     if (sm->config.out_dir == PIO_SHIFT_RIGHT) {
@@ -308,84 +322,70 @@ static bool exec_out(pio_sim_t *pio, pio_sm_t *sm, uint8_t operand, uint8_t *nex
         out_val = (count >= 32U) ? sm->osr : ((sm->osr >> (32U - count)) & mask_n(count));
         sm->osr = (count >= 32U) ? 0U : (sm->osr << count);
     }
-    sm->osr_count = (uint8_t)(sm->osr_count + count);
-    if (sm->osr_count > 32U) {
-        sm->osr_count = 32;
-    }
-    out_store(pio, sm, dest, out_val, count, next_pc, set_pc);
-    if (sm->config.autopull && sm->osr_count >= sm->config.pull_thresh) {
+    sm->osr_count = advance_shift_count(sm->osr_count, count);
+    exec_result_t result = out_store(pio, sm, dest, out_val, count);
+    if (autopull_due(sm)) {
         (void)pio_osr_refill(sm);
     }
-    return false;
+    return result;
 }
 
-static bool exec_pushpull(pio_sim_t *pio, uint8_t sm_idx, uint8_t operand)
+static pio_stall_t exec_pushpull(pio_sm_t *sm, uint8_t operand)
 {
-    pio_sm_t *sm = &pio->sm[sm_idx];
     bool is_pull = ((operand >> 7U) & 1U) != 0U;
     bool cond = ((operand >> 6U) & 1U) != 0U; /* iffull / ifempty */
     bool block = ((operand >> 5U) & 1U) != 0U;
     if (!is_pull) {
         if (cond && (sm->isr_count < sm->config.push_thresh)) {
-            return false; /* iffull but not full enough → nop */
+            return PIO_STALL_NONE; /* iffull but not full enough → nop */
         }
-        if (pio_sim_sm_is_rx_fifo_full(pio, sm_idx)) {
-            sm->fdebug |= PIO_FDEBUG_RXSTALL;
-            if (block) {
-                return true;
-            }
-            /* non-blocking push on full FIFO: data lost, ISR cleared */
-            sm->isr = 0;
-            sm->isr_count = 0;
-        } else {
-            (void)pio_isr_drain(sm);
+        if (pio_isr_drain(sm)) {
+            return PIO_STALL_NONE;
         }
-        return false;
+        sm->fdebug |= PIO_FDEBUG_RXSTALL;
+        if (block) {
+            return PIO_STALL_RX;
+        }
+        /* A non-blocking push to a full FIFO discards the ISR. */
+        sm->isr = 0;
+        sm->isr_count = 0;
+        return PIO_STALL_NONE;
     }
     if (cond && (sm->osr_count < sm->config.pull_thresh)) {
-        return false; /* ifempty but not empty enough → nop */
+        return PIO_STALL_NONE; /* ifempty but not empty enough → nop */
     }
     /* A full OSR makes PULL a fence when autopull is enabled. */
     if (sm->config.autopull && (sm->osr_count == 0U)) {
-        return false;
+        return PIO_STALL_NONE;
     }
-    if (pio_sim_sm_is_tx_fifo_empty(pio, sm_idx)) {
-        if (block) {
-            sm->fdebug |= PIO_FDEBUG_TXSTALL;
-            return true;
-        }
-        /* non-blocking pull on empty FIFO: OSR <- X */
-        sm->osr = sm->x;
-        sm->osr_count = 0;
-    } else {
-        (void)pio_osr_refill(sm);
+    if (pio_osr_refill(sm)) {
+        return PIO_STALL_NONE;
     }
-    return false;
+    if (block) {
+        sm->fdebug |= PIO_FDEBUG_TXSTALL;
+        return PIO_STALL_TX;
+    }
+    /* A non-blocking pull from an empty FIFO copies X. */
+    sm->osr = sm->x;
+    sm->osr_count = 0;
+    return PIO_STALL_NONE;
 }
 
 #if PIO_SIM_HAS_RXFIFO_MOV
 /* Indexed MOV shares the PUSH/PULL opcode. Y and immediate indices select
  * one of four slots (RP2350 11.4.8 and 11.4.9). */
-static void exec_mov_rxfifo(pio_sim_t *pio, uint8_t sm_idx, uint8_t operand)
+static void exec_mov_rxfifo(pio_sm_t *sm, uint8_t operand)
 {
-    pio_sm_t *sm = &pio->sm[sm_idx];
     bool from_rx = (operand & PIO_MOV_RXFIFO_GET) != 0U;
+    if (!pio_fifo_allows_indexed_mov(sm->config.fifo_join, from_rx)) {
+        return;
+    }
     bool idx_literal = (operand & PIO_MOV_RXFIFO_IDX) != 0U;
     uint8_t idx = idx_literal ? (uint8_t)(operand & 0x3U) : (uint8_t)(sm->y & 0x3U);
     if (from_rx) {
-        /* SM get is only valid with FJOIN_RX_GET set (GET or PUTGET mode). */
-        if ((sm->config.fifo_join != (uint8_t)PIO_FIFO_JOIN_RX_GET) &&
-            (sm->config.fifo_join != (uint8_t)PIO_FIFO_JOIN_RX_PUTGET)) {
-            return;
-        }
         sm->osr = sm->rx.buf[idx];
         sm->osr_count = 0;
     } else {
-        /* SM put is only valid with FJOIN_RX_PUT set (PUT or PUTGET mode). */
-        if ((sm->config.fifo_join != (uint8_t)PIO_FIFO_JOIN_RX_PUT) &&
-            (sm->config.fifo_join != (uint8_t)PIO_FIFO_JOIN_RX_PUTGET)) {
-            return;
-        }
         sm->rx.buf[idx] = sm->isr;
         sm->isr = 0;
         sm->isr_count = 0;
@@ -393,7 +393,7 @@ static void exec_mov_rxfifo(pio_sim_t *pio, uint8_t sm_idx, uint8_t operand)
 }
 #endif /* PIO_SIM_HAS_RXFIFO_MOV */
 
-static void exec_mov(pio_sim_t *pio, pio_sm_t *sm, uint8_t operand, uint8_t *next_pc, bool *set_pc)
+static exec_result_t exec_mov(pio_sim_t *pio, pio_sm_t *sm, uint8_t operand)
 {
     uint8_t dest = (uint8_t)((operand >> 5U) & 7U);
     uint8_t mov_op = (uint8_t)((operand >> 3U) & 3U);
@@ -422,13 +422,10 @@ static void exec_mov(pio_sim_t *pio, pio_sm_t *sm, uint8_t operand, uint8_t *nex
         break;
 #endif
     case PIO_MOV_DST_EXEC:
-        sm->exec_pending = true;
-        sm->exec_insn = (uint16_t)v;
+        queue_exec(sm, (uint16_t)v);
         break;
     case PIO_MOV_DST_PC:
-        *set_pc = true;
-        *next_pc = (uint8_t)(v & 0x1FU);
-        break;
+        return write_pc(v);
     case PIO_MOV_DST_ISR:
         sm->isr = v;
         sm->isr_count = 0;
@@ -440,24 +437,23 @@ static void exec_mov(pio_sim_t *pio, pio_sm_t *sm, uint8_t operand, uint8_t *nex
     default:
         break;
     }
+    return (exec_result_t){0};
 }
 
-static bool exec_irq(pio_sim_t *pio, uint8_t sm_idx, uint8_t operand, bool retry)
+static pio_stall_t exec_irq(pio_sim_t *pio, uint8_t sm_idx, uint8_t operand, bool retry)
 {
     bool clr = ((operand >> 6U) & 1U) != 0U;
-    bool wait = ((operand >> 5U) & 1U) != 0U;
+    bool wait = !clr && (operand & 0x20U) != 0U;
     irq_target_t t = resolve_irq_target(sm_idx, (uint8_t)(operand & 0x1FU));
     pio_sim_t *blk = irq_target_block(pio, t.block);
-    if (blk == NULL) {
-        /* prev/next target an unlinked neighbouring PIO block: set and clear
-         * have no effect; a wait can never be satisfied here. */
-        return wait && !clr;
+    if (blk != NULL) {
+        if (wait && retry) {
+            return pio_sim_irq_get(blk, t.index) ? PIO_STALL_IRQ : PIO_STALL_NONE;
+        }
+        pio_irq_write(blk, t.index, !clr);
     }
-    if (wait && !clr && retry) {
-        return pio_sim_irq_get(blk, t.index);
-    }
-    pio_irq_write(blk, t.index, !clr);
-    return wait && !clr;
+    /* A wait on an unlinked neighbouring block remains stalled. */
+    return wait ? PIO_STALL_IRQ : PIO_STALL_NONE;
 }
 
 static void exec_set(pio_sim_t *pio, pio_sm_t *sm, uint8_t operand)
@@ -482,55 +478,46 @@ static void exec_set(pio_sim_t *pio, pio_sm_t *sm, uint8_t operand)
     }
 }
 
-/* Return true on commit. Explicit PC changes take precedence over wrapping. */
-static bool exec_one(pio_sim_t *pio, uint8_t sm_idx, uint16_t insn, uint8_t *next_pc, bool *set_pc,
-                     uint8_t *delay_out)
+static exec_result_t exec_one(pio_sim_t *pio, uint8_t sm_idx, uint16_t insn)
 {
     pio_sm_t *sm = &pio->sm[sm_idx];
     uint8_t op = (uint8_t)(insn >> 13U);
     uint8_t field = (uint8_t)((insn >> 8U) & 0x1FU);
     uint8_t operand = (uint8_t)(insn & 0xFFU);
 
-    *set_pc = false;
-    *next_pc = 0;
-
     pio_side_delay_t ds = pio_decode_side_delay(&sm->config, field);
-
-    bool stalled = false;
+    exec_result_t result = {0};
     switch (op) {
     case PIO_OP_JMP:
-        stalled = exec_jmp(pio, sm, operand, next_pc, set_pc);
+        result = exec_jmp(pio, sm, operand);
         break;
     case PIO_OP_WAIT:
-        stalled = exec_wait(pio, sm_idx, operand);
+        result.stall = exec_wait(pio, sm_idx, operand);
         break;
     case PIO_OP_IN:
-        stalled = exec_in(pio, sm_idx, operand);
+        result.stall = exec_in(pio, sm_idx, operand);
         break;
     case PIO_OP_OUT:
-        stalled = exec_out(pio, sm, operand, next_pc, set_pc);
+        result = exec_out(pio, sm, operand);
         break;
     case PIO_OP_PUSHPULL:
 #if PIO_SIM_HAS_RXFIFO_MOV
         /* RP2350 indexed RX-FIFO MOV reuses this opcode; operand bit 4 is the
          * discriminator (plain PUSH/PULL encode it as 0). */
         if ((operand & PIO_MOV_RXFIFO_BIT) != 0U) {
-            exec_mov_rxfifo(pio, sm_idx, operand);
-        } else {
-            stalled = exec_pushpull(pio, sm_idx, operand);
+            exec_mov_rxfifo(sm, operand);
+            break;
         }
-#else
-        /* RP2040: no indexed RX-FIFO MOV; the low operand bits are reserved. */
-        stalled = exec_pushpull(pio, sm_idx, operand);
 #endif
+        result.stall = exec_pushpull(sm, operand);
         break;
     case PIO_OP_MOV:
-        exec_mov(pio, sm, operand, next_pc, set_pc);
+        result = exec_mov(pio, sm, operand);
         break;
     case PIO_OP_IRQ: {
         /* Only a retry of this IRQ WAIT may skip raising the flag. */
         bool retry = sm->stalled && sm->pc == sm->last_pc && insn == sm->last_insn;
-        stalled = exec_irq(pio, sm_idx, operand, retry);
+        result.stall = exec_irq(pio, sm_idx, operand, retry);
         break;
     }
     case PIO_OP_SET:
@@ -546,86 +533,70 @@ static bool exec_one(pio_sim_t *pio, uint8_t sm_idx, uint16_t insn, uint8_t *nex
                        sm->config.sideset_pindirs, true);
     }
 
-    if (stalled) {
-        return false;
+    /* MOV/OUT EXEC defer to the injected word's delay. */
+    if (result.stall == PIO_STALL_NONE && !sm->exec_pending) {
+        result.delay = ds.delay;
     }
-
-    /* Delay applies only once the instruction commits. */
-    *delay_out = ds.delay;
-    return true;
+    return result;
 }
 
-static pio_stall_t classify_stall(const pio_sm_t *sm, uint16_t insn)
-{
-    switch (insn >> 13U) {
-    case PIO_OP_IN:
-        return PIO_STALL_RX;
-    case PIO_OP_PUSHPULL:
-        return (insn & 0x80U) != 0U ? PIO_STALL_TX : PIO_STALL_RX;
-    case PIO_OP_OUT:
-        return sm->osr_count == 0U ? PIO_STALL_REFILL : PIO_STALL_TX;
-    case PIO_OP_WAIT:
-        return ((insn >> 5U) & 3U) == PIO_WAIT_IRQ ? PIO_STALL_IRQ : PIO_STALL_PIN;
-    default:
-        return PIO_STALL_IRQ;
-    }
-}
+typedef enum {
+    EXEC_FETCHED,  /* Instruction memory. Advances the PC on commit. */
+    EXEC_INJECTED, /* MOV/OUT EXEC. Keeps the PC parked. */
+    EXEC_FORCED,   /* Host write. Also bypasses the divider and delay. */
+} exec_source_t;
 
-/* A host instruction bypasses the divider and delay counter. Only a fetch
- * from instruction memory advances the PC automatically. */
-static void execute(pio_sim_t *pio, uint8_t idx, uint16_t word, bool injected, bool forced)
+static void execute(pio_sim_t *pio, uint8_t idx, uint16_t word, exec_source_t source)
 {
     pio_sm_t *sm = &pio->sm[idx];
-    uint8_t next_pc;
-    bool set_pc;
-    uint8_t delay;
-    bool committed = exec_one(pio, idx, word, &next_pc, &set_pc, &delay);
+    exec_result_t result = exec_one(pio, idx, word);
     sm->last_pc = sm->pc;
     sm->last_insn = word;
-    sm->stalled = !committed;
-    sm->forced = !committed && forced;
-    sm->stall_reason = committed ? PIO_STALL_NONE : classify_stall(sm, word);
-    sm->step = committed ? PIO_STEP_COMMIT : PIO_STEP_STALL;
-    if (!committed) {
-        if (injected) {
-            sm->exec_pending = true;
-            sm->exec_insn = word;
+    sm->stall_reason = result.stall;
+    sm->stalled = result.stall != PIO_STALL_NONE;
+    sm->forced = sm->stalled && source == EXEC_FORCED;
+    sm->step = sm->stalled ? PIO_STEP_STALL : PIO_STEP_COMMIT;
+    if (sm->stalled) {
+        if (source != EXEC_FETCHED) {
+            queue_exec(sm, word);
         }
         return;
     }
 
-    if (set_pc) {
-        sm->pc = next_pc;
-    } else if (!injected) {
+    /* Explicit PC writes take precedence over wrapping for every source. */
+    if (result.writes_pc) {
+        sm->pc = result.pc;
+    } else if (source == EXEC_FETCHED) {
         sm->pc =
             sm->pc == sm->config.wrap_top ? sm->config.wrap_bottom : (uint8_t)((sm->pc + 1U) & 31U);
     }
-    if (!forced) {
-        sm->delay = sm->exec_pending ? 0 : delay;
+    if (source != EXEC_FORCED) {
+        sm->delay = result.delay;
     }
 }
 
 void pio_sm_cycle(pio_sim_t *pio, uint8_t idx)
 {
     pio_sm_t *sm = &pio->sm[idx];
-    bool forced = sm->forced;
-    bool injected = sm->exec_pending;
-    if (!forced && sm->delay > 0U) {
+    if (!sm->forced && sm->delay > 0U) {
         sm->delay--;
         sm->step = PIO_STEP_DELAY;
     } else {
         uint16_t word = pio_sim_sm_get_instruction(pio, idx);
-        if (!injected && !pio->insn_used[sm->pc & 31U]) {
+        exec_source_t source = EXEC_FETCHED;
+        if (sm->exec_pending) {
+            source = sm->forced ? EXEC_FORCED : EXEC_INJECTED;
+            /* Consume first so a nested MOV/OUT EXEC can issue again. */
+            sm->exec_pending = false;
+        } else if (!pio->insn_used[sm->pc & 31U]) {
             pio->unwritten_fetches++;
         }
-        /* Consume before executing so a nested MOV/OUT EXEC can issue again. */
-        sm->exec_pending = false;
-        execute(pio, idx, word, injected, forced);
-        if (forced || (word >> 13U) == PIO_OP_OUT) {
+        execute(pio, idx, word, source);
+        if (source == EXEC_FORCED || (word >> 13U) == PIO_OP_OUT) {
             return;
         }
     }
-    if (sm->config.autopull && sm->osr_count >= sm->config.pull_thresh) {
+    if (autopull_due(sm)) {
         (void)pio_osr_refill(sm);
     }
 }
@@ -639,7 +610,7 @@ void pio_sim_sm_exec(pio_sim_t *pio, uint8_t sm, uint16_t insn)
     }
     s->stalled = false;
     pio_pads_begin(s);
-    execute(pio, idx, insn, true, true);
+    execute(pio, idx, insn, EXEC_FORCED);
     pio_pads_commit(pio, (uint8_t)(1U << idx));
     pio_pads_resolve(pio->pads);
     if (s->step == PIO_STEP_COMMIT && pio->on_insn != NULL) {

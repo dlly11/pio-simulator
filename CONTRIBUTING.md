@@ -21,14 +21,48 @@ indices. Add `-DCMAKE_C_COMPILER=clang` and
 `-DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all"`
 for sanitizers.
 
-## Compare with Raspberry Pi's assembler
+The simulator, assembler and DMA tests live in `tests/sim`, `tests/asm`
+and `tests/dma`. Each directory has a shared fixture and separate test
+executables by topic. For example, `ctest --test-dir build-RP2350 -R '^test_pio_asm'`
+runs the assembler suites. Register new suites in `tests/CMakeLists.txt`.
 
-CMake looks for `pioasm` on PATH. CI uses [Pico SDK 2.1.0](https://github.com/raspberrypi/pico-sdk/tree/2.1.0)
-and [matching examples](https://github.com/raspberrypi/pico-examples/tree/sdk-2.1.0).
-With those checkouts in sibling directories, run the following commands.
+The default suite round-trips all 65,536 instruction words with side-set
+disabled and with each of the ten mandatory and optional layouts. It also
+checks both WAIT polarities for every GPIO window, including out-of-range pins.
+
+## Compare simulator builds
+
+Use Python 3.8 or newer and a C11 compiler with GCC-style options. Pass the
+root of a second checkout as the reference. Both trees need the DMA
+completion and multi-block breakpoint APIs introduced in 0.4. CI also
+compares two compilers on the same source tree.
 
 ```sh
-cmake -S ../pico-sdk/tools/pioasm -B build-pioasm -DCMAKE_CXX_FLAGS="-include cstdint"
+python3 tests/differential/compare.py ../pio-simulator-reference
+python3 tests/differential/compare.py . --reference-cc gcc --cc clang
+```
+
+The script builds each tree with its own headers, then streams observations
+between the two executables. It checks register and FIFO state after each
+instruction, DMA transfers and callbacks, and the results of bounded runs.
+Both chips run by default. Add `--platform RP2350` to select one.
+
+On a mismatch, the case identifies the instruction word, DMA run or breakpoint
+run. For instructions, divide the step by three to get the configuration
+index. The remainder selects the tick. Field indices follow the order in the
+corresponding `OBSERVE` call in `tests/differential`.
+
+## Compare with Raspberry Pi's assembler
+
+CMake looks for `pioasm` on PATH. CI tests Pico SDK 2.1.0 and 2.3.1 with
+the corresponding `sdk-<version>` tags of pico-examples. For example, check out
+[SDK 2.3.1](https://github.com/raspberrypi/pico-sdk/tree/2.3.1)
+and [its examples](https://github.com/raspberrypi/pico-examples/tree/sdk-2.3.1)
+in sibling directories and run the following commands.
+
+```sh
+cmake -S ../pico-sdk/tools/pioasm -B build-pioasm \
+  -DPIOASM_VERSION_STRING=2.3.1 -DCMAKE_CXX_FLAGS="-include cstdint"
 cmake --build build-pioasm
 cmake -S . -B build-diff -DPIO_SIM_BUILD_TESTS=ON \
   -DPIOASM_EXECUTABLE="$PWD/build-pioasm/pioasm" \
@@ -40,7 +74,26 @@ ctest --test-dir build-diff -R pioasm --output-on-failure
 
 Add positive sources to `tests/pio` and rejections to `tests/pio_invalid`.
 Prefix v1-only files with `v1_`. The local rejection tests also run without
-`pioasm`. For on-board timing checks, follow the [capture guide](tests/hardware/README.md).
+`pioasm`. When Python 3.8 or newer and `pioasm` are available, the same
+CTest command also compares the acceptance and encoding of generated
+instructions, directives and expressions. For on-board timing checks,
+follow the [capture guide](tests/hardware/README.md).
+
+## Check the installed package
+
+The consumer tests exercise C11 and C++17 independently. Each build checks
+package version compatibility as well as compiling and linking the public API.
+
+```sh
+cmake --install build-RP2350 --prefix "$PWD/build-RP2350/prefix"
+for lang in C CXX; do
+  cmake -S tests/consumer -B "build-consumer-$lang" \
+    -DCMAKE_PREFIX_PATH="$PWD/build-RP2350/prefix" -DCONSUMER_LANGUAGES="$lang"
+  cmake --build "build-consumer-$lang"
+done
+./build-consumer-C/consumer
+./build-consumer-CXX/consumer_cpp
+```
 
 ## Check a change
 
@@ -51,7 +104,7 @@ Prefix v1-only files with `v1_`. The local rejection tests also run without
 - Record user-visible changes in the [changelog](CHANGELOG.md).
 
 ```sh
-find lib tests examples -type f \( -name '*.c' -o -name '*.h' \) \
+find lib tests examples -type f \( -name '*.c' -o -name '*.cpp' -o -name '*.h' \) \
   -print0 | xargs -0 clang-format --dry-run --Werror
 for chip in RP2040 RP2350; do
   jq -r '.[].file' "build-$chip/compile_commands.json" | sort -u \
@@ -61,8 +114,10 @@ doxygen Doxyfile
 ```
 
 The [CI workflow](https://github.com/dlly11/pio-simulator/blob/main/.github/workflows/ci.yml)
-also runs cppcheck, checks the installed CMake package, and merges Clang
-`-DPIO_SIM_COVERAGE=ON` runs with an 80% library line coverage minimum.
+also runs cppcheck and checks the installed CMake package. It collects Clang
+coverage (`-DPIO_SIM_COVERAGE=ON`) separately for each chip because their
+feature gates change the compiled code. The combined count of covered
+library lines must reach 80% of all instrumented lines across the two builds.
 
 ## Fuzz locally
 

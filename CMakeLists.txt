@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.21)
-project(pio_sim VERSION 0.3.0 LANGUAGES C)
+project(pio_sim VERSION 0.4.0 LANGUAGES C)
 
 include(GNUInstallDirs)
 
@@ -31,7 +31,8 @@ endif()
 set(PIO_SIM_SOURCES
     lib/src/pio_sim.c lib/src/pio_sm.c lib/src/pio_exec.c lib/src/pio_fifo.c
     lib/src/pio_irq.c lib/src/pio_pads.c lib/src/pio_encode.c lib/src/pio_gpio.c
-    lib/src/pio_clk.c lib/src/pio_dma.c lib/src/pio_dma_sniffer.c lib/src/pio_chip.c lib/src/pio_program.c
+    lib/src/pio_clk.c lib/src/pio_chip.c lib/src/pio_program.c
+    lib/src/pio_dma.c lib/src/pio_dma_channel.c lib/src/pio_dma_irq.c lib/src/pio_dma_sniffer.c
     lib/src/pio_resources.c lib/src/pio_debug.c lib/src/pio_disasm.c lib/src/pio_vcd.c
     lib/src/pio_asm.c lib/src/pio_asm_lexer.c lib/src/pio_asm_expr.c
     lib/src/pio_asm_directive.c lib/src/pio_asm_encode.c)
@@ -48,8 +49,9 @@ target_include_directories(pio_sim
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/lib/src)
 
-# Consumers need the same platform-specific types as the library.
-target_compile_features(pio_sim PUBLIC c_std_11)
+# CMAKE_C_STANDARD sets C11 for this directory. Exporting c_std_11 would
+# require C++-only consumers to enable C just to use the public headers.
+# All consumers need the same platform-specific types as the library.
 target_compile_definitions(pio_sim PUBLIC PIO_SIM_PIO_VERSION=${PIO_SIM_PIO_VERSION})
 
 set(PIO_SIM_WARNING_FLAGS
@@ -108,8 +110,7 @@ if(PIO_SIM_INSTALL)
 
     install(TARGETS pio_sim EXPORT pio_simTargets
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-        INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 
     install(DIRECTORY lib/include/ lib/config/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}

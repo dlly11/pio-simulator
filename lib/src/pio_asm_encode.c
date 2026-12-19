@@ -1,114 +1,14 @@
 /* SPDX-License-Identifier: MIT */
 #include "pio_asm_internal.h"
 
-#include <stdio.h>
+#include "pio_operands.h"
+#include "pio_sim_internal.h"
+
 #include <string.h>
 
-/* IN/MOV source name → field; returns -1 on unknown. */
-static int src_field(const char *s)
+static int operand_field(const char *const names[8], const char *token)
 {
-    if (pa_ieq(s, "pins")) {
-        return PIO_SRC_PINS;
-    }
-    if (pa_ieq(s, "x")) {
-        return PIO_SRC_X;
-    }
-    if (pa_ieq(s, "y")) {
-        return PIO_SRC_Y;
-    }
-    if (pa_ieq(s, "null")) {
-        return PIO_SRC_NULL;
-    }
-    if (pa_ieq(s, "status")) {
-        return PIO_SRC_STATUS;
-    }
-    if (pa_ieq(s, "isr")) {
-        return PIO_SRC_ISR;
-    }
-    if (pa_ieq(s, "osr")) {
-        return PIO_SRC_OSR;
-    }
-    return -1;
-}
-
-/* OUT destination name → field. */
-static int out_dest_field(const char *s)
-{
-    if (pa_ieq(s, "pins")) {
-        return (int)PIO_OUT_DST_PINS;
-    }
-    if (pa_ieq(s, "x")) {
-        return (int)PIO_OUT_DST_X;
-    }
-    if (pa_ieq(s, "y")) {
-        return (int)PIO_OUT_DST_Y;
-    }
-    if (pa_ieq(s, "null")) {
-        return (int)PIO_OUT_DST_NULL;
-    }
-    if (pa_ieq(s, "pindirs")) {
-        return (int)PIO_OUT_DST_PINDIRS;
-    }
-    if (pa_ieq(s, "pc")) {
-        return (int)PIO_OUT_DST_PC;
-    }
-    if (pa_ieq(s, "isr")) {
-        return (int)PIO_OUT_DST_ISR;
-    }
-    if (pa_ieq(s, "exec")) {
-        return (int)PIO_OUT_DST_EXEC;
-    }
-    return -1;
-}
-
-/* MOV destination name → field. (MOV's table differs from OUT/SET: pindirs=3.) */
-static int mov_dest_field(const char *s)
-{
-    if (pa_ieq(s, "pins")) {
-        return (int)PIO_MOV_DST_PINS;
-    }
-    if (pa_ieq(s, "x")) {
-        return (int)PIO_MOV_DST_X;
-    }
-    if (pa_ieq(s, "y")) {
-        return (int)PIO_MOV_DST_Y;
-    }
-#if PIO_SIM_HAS_MOV_PINDIRS
-    if (pa_ieq(s, "pindirs")) {
-        return (int)PIO_MOV_DST_PINDIRS;
-    }
-#endif
-    if (pa_ieq(s, "exec")) {
-        return (int)PIO_MOV_DST_EXEC;
-    }
-    if (pa_ieq(s, "pc")) {
-        return (int)PIO_MOV_DST_PC;
-    }
-    if (pa_ieq(s, "isr")) {
-        return (int)PIO_MOV_DST_ISR;
-    }
-    if (pa_ieq(s, "osr")) {
-        return (int)PIO_MOV_DST_OSR;
-    }
-    return -1;
-}
-
-/* SET destination name → field (same numbering as OUT for the valid subset). */
-static int set_dest_field(const char *s)
-{
-    if (pa_ieq(s, "pins")) {
-        return (int)PIO_DST_PINS;
-    }
-    if (pa_ieq(s, "x")) {
-        return (int)PIO_DST_X;
-    }
-    if (pa_ieq(s, "y")) {
-        return (int)PIO_DST_Y;
-    }
-    if (pa_ieq(s, "pindirs")) {
-        return (int)PIO_DST_PINDIRS;
-    }
-    return -1;
+    return pa_find_keyword(token, names, 8U);
 }
 
 static bool is_side(const char *s)
@@ -130,7 +30,7 @@ static bool extract_side_delay(asm_ctx_t *ctx, char *tok[], uint8_t *n, uint32_t
                 return false;
             }
             last[len - 1U] = '\0';
-            if (!pa_resolve_uint(ctx, last + 1, delay)) {
+            if (!pa_parse_expression(ctx, last + 1, delay)) {
                 pa_set_error(ctx, "bad delay value");
                 return false;
             }
@@ -188,11 +88,24 @@ static bool pack_delay_sideset(asm_ctx_t *ctx, uint32_t delay, uint32_t side, bo
 
 /* ── Instruction assembly ──────────────────────────────────────────────────── */
 
+/* An optional comma belongs just before the indicated operand. A zero
+ * position means this instruction has no separator. */
+static bool check_comma(asm_ctx_t *ctx, const pa_tokens_t *tokens, uint8_t before)
+{
+    if (tokens->comma_at != 0U && tokens->comma_at != before) {
+        pa_set_error(ctx, "unexpected comma");
+        return false;
+    }
+    return true;
+}
+
 /* Each mnemonic encoder fills *base with the opcode+operand word (no
  * delay/side-set field) and returns true, or sets an error and returns false. */
 
-static bool enc_jmp(asm_ctx_t *ctx, char *tok[], uint8_t n, uint16_t *base)
+static bool enc_jmp(asm_ctx_t *ctx, const pa_tokens_t *tokens, uint16_t *base)
 {
+    char *const *tok = tokens->items;
+    uint8_t n = tokens->count;
     if (n < 2U) {
         pa_set_error(ctx, "jmp needs a target");
         return false;
@@ -222,6 +135,9 @@ static bool enc_jmp(asm_ctx_t *ctx, char *tok[], uint8_t n, uint16_t *base)
         cond = PIO_COND_PIN;
         target_from = 2U;
     }
+    if (!check_comma(ctx, tokens, target_from)) {
+        return false;
+    }
     uint32_t addr;
     if (!pa_resolve_uint_join(ctx, tok, target_from, n, &addr)) {
         pa_set_error(ctx, "unknown jmp target/label");
@@ -235,206 +151,174 @@ static bool enc_jmp(asm_ctx_t *ctx, char *tok[], uint8_t n, uint16_t *base)
     return true;
 }
 
-static bool is_wait_source(const char *t)
+typedef struct {
+    uint8_t field; /* IRQ flag plus addressing mode. */
+    bool clear;
+    bool wait;
+} irq_operand_t;
+
+/* WAIT IRQ and IRQ share their addressing modes. Only IRQ accepts an
+ * action between the optional neighbour and the flag number. */
+static bool parse_irq(asm_ctx_t *ctx, const pa_tokens_t *tokens, uint8_t i, bool allow_action,
+                      irq_operand_t *irq)
 {
-    if (pa_ieq(t, "gpio") || pa_ieq(t, "pin") || pa_ieq(t, "irq")) {
-        return true;
-    }
-#if PIO_SIM_HAS_WAIT_JMPPIN
-    if (pa_ieq(t, "jmppin")) {
-        return true;
+    char *const *tok = tokens->items;
+    uint8_t n = tokens->count;
+    uint8_t mode = 0;
+#if PIO_SIM_HAS_IRQ_PREVNEXT
+    if (i < n && (pa_ieq(tok[i], "prev") || pa_ieq(tok[i], "next"))) {
+        if (!pa_require_prog_version(ctx, 1, "irq prev/next")) {
+            return false;
+        }
+        mode = pa_ieq(tok[i++], "prev") ? PIO_IRQ_PREV : PIO_IRQ_NEXT;
     }
 #endif
-    return false;
-}
-
-static bool enc_wait(asm_ctx_t *ctx, char *tok[], uint8_t n, uint16_t *base)
-{
-    if (n < 2U) {
-        pa_set_error(ctx, "wait needs <src> <index>");
+    if (!check_comma(ctx, tokens, allow_action ? 0U : i)) {
         return false;
     }
-    /* Polarity is optional (pioasm defaults it to 1): `wait <pol> <src> …` or
-     * `wait <src> …`. */
-    uint32_t pol = 1;
-    uint8_t si; /* token index of the source keyword */
-    if (is_wait_source(tok[1])) {
-        si = 1U;
-    } else {
-        if (!pa_resolve_value(ctx, tok[1], &pol)) {
-            pa_set_error(ctx, "bad wait polarity");
-            return false;
+    if (allow_action && i < n) {
+        irq->clear = pa_ieq(tok[i], "clear");
+        irq->wait = pa_ieq(tok[i], "wait");
+        if (irq->clear || irq->wait || pa_ieq(tok[i], "set") || pa_ieq(tok[i], "nowait")) {
+            i++;
         }
-        if (pol > 1U) {
-            pa_set_error(ctx, "wait polarity out of range (0..1)");
-            return false;
-        }
-        si = 2U;
     }
-    if (si >= n) {
+    if (i < n && pa_ieq(tok[n - 1U], "rel")) {
+        if (mode != 0U) {
+            pa_set_error(ctx, "irq rel cannot combine with prev/next");
+            return false;
+        }
+        mode = PIO_IRQ_REL;
+        n--;
+    }
+    uint32_t index;
+    if (i + 1U != n || !pa_resolve_value(ctx, tok[i], &index) || index >= PIO_SIM_NUM_IRQ) {
+        pa_set_error(ctx, "bad irq index (0..7)");
+        return false;
+    }
+    irq->field = (uint8_t)(mode | index);
+    return true;
+}
+
+static int wait_source(const char *name)
+{
+    static const char *const names[] = {
+        [PIO_WAIT_GPIO] = "gpio",
+        [PIO_WAIT_PIN] = "pin",
+        [PIO_WAIT_IRQ] = "irq",
+#if PIO_SIM_HAS_WAIT_JMPPIN
+        [PIO_WAIT_JMPPIN] = "jmppin",
+#endif
+    };
+    return pa_find_keyword(name, names, sizeof(names) / sizeof(names[0]));
+}
+
+static bool record_gpio(asm_ctx_t *ctx, uint32_t index)
+{
+    unsigned limit = pa_version(ctx) == 0 ? PIO_SIM_PIN_WINDOW : PIO_SIM_NUM_PINS;
+    if (index >= limit) {
+        pa_set_error(ctx, "absolute GPIO outside target range");
+        return false;
+    }
+    /* Only the low five bits fit in the instruction. Track the 16-pin
+     * ranges separately so the loader can select a compatible window. */
+    ctx->out->used_gpio_ranges |= (uint8_t)(1U << (index / 16U));
+    if ((ctx->out->used_gpio_ranges & 5U) == 5U) {
+        pa_set_error(ctx, "WAIT GPIO references require different GPIO windows");
+        return false;
+    }
+    return true;
+}
+
+static bool enc_wait(asm_ctx_t *ctx, const pa_tokens_t *tokens, uint16_t *base)
+{
+    char *const *tok = tokens->items;
+    uint8_t n = tokens->count;
+    if (n < 2U) {
         pa_set_error(ctx, "wait needs a source");
         return false;
     }
-    const char *srctok = tok[si];
-    uint8_t source;
-    if (pa_ieq(srctok, "gpio")) {
-        source = PIO_WAIT_GPIO;
-    } else if (pa_ieq(srctok, "pin")) {
-        source = PIO_WAIT_PIN;
-    } else if (pa_ieq(srctok, "irq")) {
-        source = PIO_WAIT_IRQ;
-#if PIO_SIM_HAS_WAIT_JMPPIN
-    } else if (pa_ieq(srctok, "jmppin")) {
-        source = PIO_WAIT_JMPPIN;
-#endif
-    } else {
-        pa_set_error(ctx, "bad wait source");
-        return false;
+    /* Polarity defaults to 1 when the source follows WAIT directly. */
+    uint32_t pol = 1;
+    uint8_t i = 2U;
+    int source = wait_source(tok[1]);
+    if (source < 0) {
+        if (!pa_resolve_value(ctx, tok[1], &pol) || pol > 1U) {
+            pa_set_error(ctx, "bad wait polarity (0..1)");
+            return false;
+        }
+        source = i < n ? wait_source(tok[i]) : -1;
+        if (source < 0) {
+            pa_set_error(ctx, "bad wait source");
+            return false;
+        }
+        i++;
     }
-
+    if (source == PIO_WAIT_IRQ) {
+        irq_operand_t irq = {0};
+        if (!parse_irq(ctx, tokens, i, false, &irq)) {
+            return false;
+        }
+        *base = pio_sim_encode_wait((uint8_t)pol, PIO_WAIT_IRQ, irq.field);
+        return true;
+    }
+    uint32_t index = 0;
 #if PIO_SIM_HAS_WAIT_JMPPIN
     if (source == PIO_WAIT_JMPPIN) {
-        /* `jmppin` (index 0) or `jmppin + <expr>`. */
-        uint32_t idx = 0;
-        if (n > (uint8_t)(si + 1U)) {
-            uint8_t from = (uint8_t)(si + 1U);
-            if (!pa_ieq(tok[from], "+") || n != from + 2U ||
-                !pa_resolve_value(ctx, tok[from + 1U], &idx)) {
-                pa_set_error(ctx, "bad jmppin index");
-                return false;
-            }
-        }
-        if (!pa_require_prog_version(ctx, 1, "wait jmppin")) {
+        if (!check_comma(ctx, tokens, 0) || !pa_require_prog_version(ctx, 1, "wait jmppin")) {
             return false;
         }
-        if (idx > 3U) {
-            pa_set_error(ctx, "jmppin index out of range (0..3)");
+        if (i < n && (i + 2U != n || !pa_ieq(tok[i], "+") ||
+                      !pa_resolve_value(ctx, tok[i + 1U], &index) || index > 3U)) {
+            pa_set_error(ctx, "bad jmppin offset (0..3)");
             return false;
         }
-        *base = pio_sim_encode_wait_jmppin((uint8_t)pol, (uint8_t)idx);
+        *base = pio_sim_encode_wait_jmppin((uint8_t)pol, (uint8_t)index);
         return true;
     }
 #endif
-
-    /* For irq: optional `prev`/`next` precede the index; optional `rel` trails. */
-    uint8_t idx_from = (uint8_t)(si + 1U);
-    uint8_t idx_to = n;
-    bool rel = false;
-    bool prev = false;
-    bool next = false;
-    if (source == PIO_WAIT_IRQ) {
-#if PIO_SIM_HAS_IRQ_PREVNEXT
-        if ((idx_from < n) && pa_ieq(tok[idx_from], "prev")) {
-            prev = true;
-            idx_from++;
-        } else if ((idx_from < n) && pa_ieq(tok[idx_from], "next")) {
-            next = true;
-            idx_from++;
-        } else {
-            /* absolute or rel */
-        }
-#endif
-        if ((n > idx_from) && pa_ieq(tok[n - 1U], "rel")) {
-            rel = true;
-            idx_to = (uint8_t)(n - 1U);
-        }
-    }
-    if (idx_from >= idx_to) {
-        pa_set_error(ctx, "wait needs an index");
-        return false;
-    }
-    uint32_t idx;
-    if (idx_from + 1U != idx_to || !pa_resolve_value(ctx, tok[idx_from], &idx)) {
+    if (!check_comma(ctx, tokens, i) || i + 1U != n || !pa_resolve_value(ctx, tok[i], &index)) {
         pa_set_error(ctx, "bad wait index");
         return false;
     }
-    /* An IRQ index is 3-bit (0..7): mode bits [4:3] select rel/prev/next and a
-     * larger value would corrupt them. GPIO/PIN indices are 5-bit pin numbers. */
-    if (source == PIO_WAIT_IRQ) {
-        if (idx > 7U) {
-            pa_set_error(ctx, "wait irq index out of range (0..7)");
+    if (source == PIO_WAIT_GPIO) {
+        if (!record_gpio(ctx, index)) {
             return false;
         }
-    } else if (idx > 31U) {
-        pa_set_error(ctx, "wait index out of range (0..31)");
+    } else if (index >= PIO_SIM_PIN_WINDOW) {
+        pa_set_error(ctx, "wait pin index out of range (0..31)");
         return false;
     }
-    if (rel && (prev || next)) {
-        pa_set_error(ctx, "wait irq rel cannot combine with prev/next");
-        return false;
-    }
-    if (rel) {
-        *base = pio_sim_encode_wait_irq_rel((uint8_t)pol, (uint8_t)idx);
-        return true;
-    }
-    uint8_t field = (uint8_t)(idx & 0x1FU);
-#if PIO_SIM_HAS_IRQ_PREVNEXT
-    if ((prev || next) && !pa_require_prog_version(ctx, 1, "wait irq prev/next")) {
-        return false;
-    }
-    if (prev) {
-        field = (uint8_t)((idx & 0x7U) | PIO_IRQ_PREV);
-    } else if (next) {
-        field = (uint8_t)((idx & 0x7U) | PIO_IRQ_NEXT);
-    } else {
-        /* absolute index */
-    }
-#else
-    (void)prev;
-    (void)next;
-#endif
-    *base = pio_sim_encode_wait((uint8_t)pol, source, field);
+    *base = pio_sim_encode_wait((uint8_t)pol, (uint8_t)source, (uint8_t)index);
     return true;
 }
 
-static bool enc_in(asm_ctx_t *ctx, char *tok[], uint8_t n, uint16_t *base)
+static bool enc_shift(asm_ctx_t *ctx, char *tok[], uint8_t n, uint16_t *base, bool input)
 {
-    if (n < 3U) {
-        pa_set_error(ctx, "in needs <src>, <count>");
+    /* Like pioasm, accept IN STATUS using the MOV source encoding. */
+    int field = n == 3U ? operand_field(input ? pio_sources : pio_out_destinations, tok[1]) : -1;
+    uint32_t count;
+    if (field < 0 || !pa_resolve_value(ctx, tok[2], &count)) {
+        pa_set_error(ctx, input ? "bad in operands" : "bad out operands");
         return false;
     }
-    /* `in status, <n>` encodes source 101 (0x40a8). Hardware documents IN
-     * source 101 as reserved (STATUS is nominally a MOV source), but real pioasm
-     * accepts it, so for bit-exact parity we do too. src_field maps "status" to
-     * PIO_SRC_STATUS and read_source() already reads it as an IN source. */
-    int src = src_field(tok[1]);
-    uint32_t cnt;
-    if ((src < 0) || n != 3U || !pa_resolve_value(ctx, tok[2], &cnt)) {
-        pa_set_error(ctx, "bad in operands");
+    if (count == 0U || count > 32U) {
+        pa_set_error(ctx,
+                     input ? "in count out of range (1..32)" : "out count out of range (1..32)");
         return false;
     }
-    if ((cnt < 1U) || (cnt > 32U)) {
-        pa_set_error(ctx, "in count out of range (1..32)");
-        return false;
-    }
-    /* The 5-bit bit-count field encodes 32 as 0. */
-    *base = pio_sim_encode_in((uint8_t)src, (uint8_t)(cnt & 0x1FU));
-    return true;
-}
-
-static bool enc_out(asm_ctx_t *ctx, char *tok[], uint8_t n, uint16_t *base)
-{
-    if (n < 3U) {
-        pa_set_error(ctx, "out needs <dest>, <count>");
-        return false;
-    }
-    int dest = out_dest_field(tok[1]);
-    uint32_t cnt;
-    if ((dest < 0) || n != 3U || !pa_resolve_value(ctx, tok[2], &cnt)) {
-        pa_set_error(ctx, "bad out operands");
-        return false;
-    }
-    if ((cnt < 1U) || (cnt > 32U)) {
-        pa_set_error(ctx, "out count out of range (1..32)");
-        return false;
-    }
-    /* The 5-bit bit-count field encodes 32 as 0. */
-    *base = pio_sim_encode_out((uint8_t)dest, (uint8_t)(cnt & 0x1FU));
+    *base = input ? pio_sim_encode_in((uint8_t)field, (uint8_t)count)
+                  : pio_sim_encode_out((uint8_t)field, (uint8_t)count);
     return true;
 }
 
 static bool enc_fifo(asm_ctx_t *ctx, char *tok[], uint8_t n, uint16_t *base, bool push)
 {
+    pio_fifo_join_t join = ctx->out->fifo_join;
+    if (push && join != PIO_FIFO_JOIN_NONE && join != PIO_FIFO_JOIN_RX) {
+        pa_set_error(ctx, "push requires .fifo txrx or rx");
+        return false;
+    }
     bool conditional = n > 1U && pa_ieq(tok[1], push ? "iffull" : "ifempty");
     uint8_t i = conditional ? 2U : 1U;
     bool block = true;
@@ -464,8 +348,7 @@ static bool enc_rxfifo(asm_ctx_t *ctx, char *tok[], uint16_t *base)
     if (!pa_require_prog_version(ctx, 1, "mov rxfifo[]")) {
         return false;
     }
-    if (ctx->out->fifo_join != PIO_FIFO_JOIN_RX_PUTGET &&
-        ctx->out->fifo_join != (put ? PIO_FIFO_JOIN_RX_PUT : PIO_FIFO_JOIN_RX_GET)) {
+    if (!pio_fifo_allows_indexed_mov(ctx->out->fifo_join, get)) {
         pa_set_error(ctx, "FIFO mode incompatible with indexed move");
         return false;
     }
@@ -502,7 +385,7 @@ static bool enc_mov(asm_ctx_t *ctx, char *tok[], uint8_t n, uint16_t *base)
         return enc_rxfifo(ctx, tok, base);
     }
 #endif
-    int dest = mov_dest_field(tok[1]);
+    int dest = operand_field(pio_mov_destinations, tok[1]);
 #if PIO_SIM_HAS_MOV_PINDIRS
     if (dest == (int)PIO_MOV_DST_PINDIRS && !pa_require_prog_version(ctx, 1, "mov pindirs")) {
         return false;
@@ -519,7 +402,7 @@ static bool enc_mov(asm_ctx_t *ctx, char *tok[], uint8_t n, uint16_t *base)
             return false;
         }
     }
-    int src = src_field(tok[n - 1U]);
+    int src = operand_field(pio_sources, tok[n - 1U]);
     if (dest < 0 || src < 0) {
         pa_set_error(ctx, "bad mov operands");
         return false;
@@ -528,35 +411,13 @@ static bool enc_mov(asm_ctx_t *ctx, char *tok[], uint8_t n, uint16_t *base)
     return true;
 }
 
-static bool enc_irq(asm_ctx_t *ctx, char *tok[], uint8_t n, uint16_t *base)
+static bool enc_irq(asm_ctx_t *ctx, const pa_tokens_t *tokens, uint16_t *base)
 {
-    uint8_t i = 1U;
-    uint8_t mode = 0;
-#if PIO_SIM_HAS_IRQ_PREVNEXT
-    if (i < n && (pa_ieq(tok[i], "prev") || pa_ieq(tok[i], "next"))) {
-        if (!pa_require_prog_version(ctx, 1, "irq prev/next")) {
-            return false;
-        }
-        mode = pa_ieq(tok[i++], "prev") ? PIO_IRQ_PREV : PIO_IRQ_NEXT;
-    }
-#endif
-    bool clear = i < n && pa_ieq(tok[i], "clear");
-    bool wait = i < n && pa_ieq(tok[i], "wait");
-    if (i < n && (clear || wait || pa_ieq(tok[i], "set") || pa_ieq(tok[i], "nowait"))) {
-        i++;
-    }
-    bool rel = i < n && pa_ieq(tok[n - 1U], "rel");
-    if (rel && mode != 0U) {
-        pa_set_error(ctx, "irq rel cannot combine with prev/next");
+    irq_operand_t irq = {0};
+    if (!parse_irq(ctx, tokens, 1, true, &irq)) {
         return false;
     }
-    uint32_t idx;
-    if (n != i + (rel ? 2U : 1U) || !pa_resolve_value(ctx, tok[i], &idx) || idx > 7U) {
-        pa_set_error(ctx, "bad irq index (0..7)");
-        return false;
-    }
-    *base = rel ? pio_sim_encode_irq_rel(clear, wait, (uint8_t)idx)
-                : pio_sim_encode_irq(clear, wait, (uint8_t)(mode | idx));
+    *base = pio_sim_encode_irq(irq.clear, irq.wait, irq.field);
     return true;
 }
 
@@ -566,7 +427,7 @@ static bool enc_set(asm_ctx_t *ctx, char *tok[], uint8_t n, uint16_t *base)
         pa_set_error(ctx, "set needs <dest>, <value>");
         return false;
     }
-    int dest = set_dest_field(tok[1]);
+    int dest = operand_field(pio_set_destinations, tok[1]);
     uint32_t val;
     if ((dest < 0) || n != 3U || !pa_resolve_value(ctx, tok[2], &val)) {
         pa_set_error(ctx, "bad set operands");
@@ -580,10 +441,42 @@ static bool enc_set(asm_ctx_t *ctx, char *tok[], uint8_t n, uint16_t *base)
     return true;
 }
 
-/* Encode the opcode word for the mnemonic in tok[0]. */
-static bool encode_mnemonic(asm_ctx_t *ctx, char *tok[], uint8_t n, uint16_t *base)
+static bool encode_mnemonic(asm_ctx_t *ctx, pa_tokens_t *tokens, uint16_t *base)
 {
+    char **tok = tokens->items;
+    uint8_t n = tokens->count;
     const char *m = tok[0];
+    if (pa_ieq(m, "jmp")) {
+        return enc_jmp(ctx, tokens, base);
+    }
+    if (pa_ieq(m, "wait")) {
+        return enc_wait(ctx, tokens, base);
+    }
+    if (pa_ieq(m, "irq")) {
+        return enc_irq(ctx, tokens, base);
+    }
+    if (pa_ieq(m, "in")) {
+        return check_comma(ctx, tokens, 2) && enc_shift(ctx, tok, n, base, true);
+    }
+    if (pa_ieq(m, "out")) {
+        return check_comma(ctx, tokens, 2) && enc_shift(ctx, tok, n, base, false);
+    }
+    if (pa_ieq(m, "set")) {
+        return check_comma(ctx, tokens, 2) && enc_set(ctx, tok, n, base);
+    }
+    if (pa_ieq(m, "mov")) {
+        uint8_t source = n > 1U && pa_ieq(tok[1], "rxfifo") ? 3U : 2U;
+        return check_comma(ctx, tokens, source) && enc_mov(ctx, tok, n, base);
+    }
+    if (!check_comma(ctx, tokens, 0)) {
+        return false;
+    }
+    if (pa_ieq(m, "push")) {
+        return enc_fifo(ctx, tok, n, base, true);
+    }
+    if (pa_ieq(m, "pull")) {
+        return enc_fifo(ctx, tok, n, base, false);
+    }
     if (pa_ieq(m, "nop")) {
         if (n != 1U) {
             pa_set_error(ctx, "nop takes no operands");
@@ -592,47 +485,20 @@ static bool encode_mnemonic(asm_ctx_t *ctx, char *tok[], uint8_t n, uint16_t *ba
         *base = pio_sim_encode_nop();
         return true;
     }
-    if (pa_ieq(m, "jmp")) {
-        return enc_jmp(ctx, tok, n, base);
-    }
-    if (pa_ieq(m, "wait")) {
-        return enc_wait(ctx, tok, n, base);
-    }
-    if (pa_ieq(m, "in")) {
-        return enc_in(ctx, tok, n, base);
-    }
-    if (pa_ieq(m, "out")) {
-        return enc_out(ctx, tok, n, base);
-    }
-    if (pa_ieq(m, "push")) {
-        return enc_fifo(ctx, tok, n, base, true);
-    }
-    if (pa_ieq(m, "pull")) {
-        return enc_fifo(ctx, tok, n, base, false);
-    }
-    if (pa_ieq(m, "mov")) {
-        return enc_mov(ctx, tok, n, base);
-    }
-    if (pa_ieq(m, "irq")) {
-        return enc_irq(ctx, tok, n, base);
-    }
-    if (pa_ieq(m, "set")) {
-        return enc_set(ctx, tok, n, base);
-    }
     pa_set_error(ctx, "unknown mnemonic");
     return false;
 }
 
-bool pa_assemble_insn(asm_ctx_t *ctx, char *tok[], uint8_t n, uint16_t *out)
+bool pa_assemble_insn(asm_ctx_t *ctx, pa_tokens_t *tokens, uint16_t *out)
 {
     uint32_t delay = 0;
     uint32_t side = 0;
     bool has_side = false;
-    if (!extract_side_delay(ctx, tok, &n, &side, &has_side, &delay)) {
+    if (!extract_side_delay(ctx, tokens->items, &tokens->count, &side, &has_side, &delay)) {
         return false;
     }
     uint16_t base = 0;
-    if (!encode_mnemonic(ctx, tok, n, &base)) {
+    if (!encode_mnemonic(ctx, tokens, &base)) {
         return false;
     }
     uint16_t ds = 0;
