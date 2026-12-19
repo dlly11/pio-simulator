@@ -5,7 +5,7 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] (0.4.0)
+## [Unreleased] (0.5.0)
 
 ### Fixed
 
@@ -31,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve the original PC and instruction in pending trace notifications
   when a callback executes a host instruction on another machine.
 - Check RP2040 system clock dividers and DMA interrupt acknowledgements.
+- Preserve the fractional phase when shortening a running or disabled
+  state machine's divider, preventing a burst of extra instructions.
+- Remove moved PIO blocks from the old group's tick order, shared GPIO
+  drivers and RP2350 IRQ ring. Preserve the other blocks' GPIO functions.
 - Release instruction memory after failed setup in the shared-memory guide.
 
 ### Added
@@ -41,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   state machine together. Failed attempts leave both unchanged.
 - Scheduled inputs, stall reports, breakpoints, disassembly, cycle traces,
   VCD output and a Pico/Pico 2 timing comparison.
+- `pio_vcd_begin_clock` records timestamps using the full clock ratio.
+  `pio_sim_group_deinit` returns grouped blocks to standalone operation.
 - Cross-block and DMA completion breakpoints, C++ linkage and a POSIX UART
   recorder for timing, fractional divider and RX stall comparisons.
 - RP2350 DMA count and address modes, RX FIFO byte offsets, and examples
@@ -53,8 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Single-source IRQ enables now take an SDK source index.
 - Only the selected DMA request paces a transfer. Unpaced FIFO overruns
   and underruns now complete the transfer and set the corresponding debug flag.
-- The layouts of `pio_sim_t`, `pio_sm_t`, `pio_program_t`, `pio_dma_t` and
-  `dma_channel_config` changed. Rebuild consumers with matching headers.
+- The layouts of `pio_sim_t`, `pio_sm_t`, `pio_program_t`, `pio_dma_t`,
+  `dma_channel_config`, `pio_chip_t` and `pio_vcd_t` changed. Rebuild
+  consumers with matching headers.
 - The CMake target leaves the choice of language standard to the consumer.
   The library still builds as C11.
 - Versioned CMake requests must match the package's major and minor versions.

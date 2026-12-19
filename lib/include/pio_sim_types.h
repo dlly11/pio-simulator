@@ -211,11 +211,12 @@ typedef struct {
     /** PIO blocks whose state machines drive this pad set (this block alone, or all
      * blocks of a shared group). Resolution uses the latched outputs of each block. */
     struct pio_sim *owners[PIO_SIM_NUM_PIO];
-    uint8_t owner_count; /**< number of valid entries in owners[]             */
+    uint8_t owner_count; /**< Slot limit. A vacated FUNCSEL slot has a NULL owner. */
 } pio_pads_t;
 
 struct pio_sim_snapshot;
 struct pio_stimulus;
+struct pio_sim_group;
 
 /** One PIO block: shared instruction memory, four state machines, IRQ flags,
  * the pad model, and the external-device / trace hooks. */
@@ -277,13 +278,18 @@ typedef struct pio_sim {
     struct pio_sim *irq_prev; /**< `prev`-addressed neighbouring PIO (or NULL) */
     struct pio_sim *irq_next; /**< `next`-addressed neighbouring PIO (or NULL) */
 #endif
+    struct pio_sim_group *group; /**< Current clock group, or NULL for a standalone block. */
+#if PIO_SIM_NUM_PIO > 2
+    uint64_t peer_levels; /**< Latest levels from the other two blocks on shared pads. */
+    uint64_t peer_dirs;   /**< Latest directions from the other two blocks on shared pads. */
+#endif
 } pio_sim_t;
 
 /** A set of PIO blocks clocked in lockstep (and, on RP2350, IRQ-ring linked),
  * optionally sharing one pad set. */
-typedef struct {
+typedef struct pio_sim_group {
     pio_sim_t *blk[PIO_SIM_NUM_PIO]; /**< member blocks (blk[0..count-1])          */
-    uint8_t count;                   /**< number of member blocks (1..PIO_SIM_NUM_PIO) */
+    uint8_t count;                   /**< Number of members. Zero after the last block leaves. */
     bool shared;                     /**< blocks share `pads` (pio_sim_group_init_shared) */
     pio_pads_t pads;                 /**< the shared pad set, when `shared` */
 } pio_sim_group_t;

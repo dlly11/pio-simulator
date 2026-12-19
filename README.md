@@ -94,7 +94,7 @@ For an installed package, run `cmake --install build --prefix /path/to/prefix`,
 then configure your project with `-DCMAKE_PREFIX_PATH=/path/to/prefix`.
 
 ```cmake
-find_package(pio_sim 0.4 CONFIG REQUIRED)
+find_package(pio_sim 0.5 CONFIG REQUIRED)
 target_link_libraries(my_tests PRIVATE pio_sim::pio_sim)
 ```
 

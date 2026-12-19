@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "fixture.h"
+#include "pio_gpio.h"
 
 static void test_group_runs_blocks_in_lockstep(void)
 {
@@ -15,7 +16,214 @@ static void test_group_runs_blocks_in_lockstep(void)
     TEST_ASSERT_EQUAL_UINT64(5U, b.cycle);
 }
 
+static void drive_pin(pio_sim_t *block, uint8_t pin, bool high)
+{
+    pio_sm_config config = pio_get_default_sm_config();
+    sm_config_set_set_pins(&config, pin, 1);
+    pio_sim_sm_init(block, 0, 0, &config);
+    pio_sim_sm_set_consecutive_pindirs(block, 0, pin, 1, true);
+    pio_sim_sm_exec(block, 0, pio_sim_encode_set(PIO_DST_PINS, high ? 1 : 0));
+}
+
+static void test_moved_block_stops_driving_previous_mux_and_ticking_there(void)
+{
+    pio_sim_t other;
+    pio_sim_init(&other);
+    pio_sim_t *blocks[] = {&other, &pio};
+    pio_sim_group_t original, moved;
+    pio_sim_group_init_shared(&original, blocks, 2);
+    TEST_ASSERT_TRUE(pio_sim_gpio_init(&other, 2));
+    drive_pin(&other, 2, false);
+    pio_sim_set_pin(&pio, 3, true);
+
+    pio_sim_group_init(&moved, blocks, 1);
+    drive_pin(&other, 2, true);
+    pio_sim_group_tick(&original);
+    TEST_ASSERT_FALSE(pio_sim_get_pin(&pio, 2));
+    TEST_ASSERT_TRUE(pio_sim_get_pin(&other, 2));
+    TEST_ASSERT_TRUE(pio_sim_get_pin(&pio, 3));
+    TEST_ASSERT_FALSE(pio_sim_get_pin(&other, 3));
+    TEST_ASSERT_TRUE(pio_sim_gpio_init(&pio, 4));
+    TEST_ASSERT_EQUAL_INT(PIO_GPIO_FUNC_PIO1, pio_sim_gpio_get_function(&pio, 4));
+    TEST_ASSERT_EQUAL_UINT64(1, pio_sim_get_cycle(&pio));
+    TEST_ASSERT_EQUAL_UINT64(0, pio_sim_get_cycle(&other));
+    const uint8_t masks[] = {1, 2};
+    pio_sim_group_enable_sm_mask_in_sync(&original, masks);
+    TEST_ASSERT_TRUE(pio_sim_sm_is_enabled(&pio, 0));
+    TEST_ASSERT_FALSE(pio_sim_sm_is_enabled(&other, 1));
+    pio_sim_group_tick(&moved);
+    TEST_ASSERT_EQUAL_UINT64(1, pio_sim_get_cycle(&other));
+}
+
+static void test_moving_between_shared_groups_restores_legacy_latches(void)
+{
+    pio_sim_t other;
+    pio_sim_init(&other);
+    pio_sim_t *blocks[] = {&pio, &other};
+    pio_sim_group_t original, moved;
+    pio_sim_group_init_shared(&original, blocks, 2);
+    drive_pin(&pio, 2, false);
+    drive_pin(&other, 2, true);
+    drive_pin(&other, 3, true);
+    TEST_ASSERT_TRUE(pio_sim_get_pin(&pio, 2));
+    TEST_ASSERT_TRUE(pio_sim_get_pin(&pio, 3));
+
+    pio_sim_group_init_shared(&moved, &blocks[1], 1);
+    TEST_ASSERT_TRUE(pio_sim_pin_is_pio_output(&pio, 2));
+    TEST_ASSERT_FALSE(pio_sim_get_pin(&pio, 2));
+    TEST_ASSERT_FALSE(pio_sim_pin_is_pio_output(&pio, 3));
+    TEST_ASSERT_TRUE(pio_sim_get_pin(&other, 2));
+    TEST_ASSERT_TRUE(pio_sim_get_pin(&other, 3));
+}
+
+static void test_rebuilding_group_with_its_own_list_releases_omitted_members(void)
+{
+    pio_sim_t other;
+    pio_sim_init(&other);
+    pio_sim_t *blocks[] = {&pio, &other};
+    pio_sim_group_t g;
+    pio_sim_group_init_shared(&g, blocks, 2);
+    drive_pin(&pio, 0, true);
+    pio_sim_group_init_shared(&g, &g.blk[1], 1);
+    TEST_ASSERT_TRUE(pio_sim_get_pin(&pio, 0));
+    TEST_ASSERT_FALSE(pio_sim_get_pin(&other, 0));
+    pio_sim_set_pin(&other, 4, true);
+    TEST_ASSERT_FALSE(pio_sim_get_pin(&pio, 4));
+    pio_sim_group_tick(&g);
+    TEST_ASSERT_EQUAL_UINT64(0, pio_sim_get_cycle(&pio));
+    TEST_ASSERT_EQUAL_UINT64(1, pio_sim_get_cycle(&other));
 #if PIO_SIM_HAS_IRQ_PREVNEXT
+    pio_sim_sm_exec(&pio, 0, pio_sim_encode_irq(false, false, PIO_IRQ_NEXT | 3U));
+    TEST_ASSERT_FALSE(pio_sim_irq_get(&other, 3));
+#endif
+}
+
+static void test_group_deinit_restores_private_pads_and_frees_group_storage(void)
+{
+    pio_sim_t other;
+    pio_sim_init(&other);
+    pio_sim_group_t g;
+    pio_sim_t *blocks[] = {&pio, &other};
+    pio_sim_set_pin(&pio, 1, true);
+    pio_sim_group_init_shared(&g, blocks, 1);
+    TEST_ASSERT_FALSE(pio_sim_get_pin(&pio, 1));
+    drive_pin(&pio, 2, true);
+    pio_sim_group_deinit(&g);
+    TEST_ASSERT_TRUE(pio_sim_get_pin(&pio, 1));
+    TEST_ASSERT_TRUE(pio_sim_get_pin(&pio, 2));
+    pio_sim_group_init_shared(&g, &blocks[1], 1);
+    pio_sim_group_tick(&g);
+    TEST_ASSERT_EQUAL_UINT64(0, pio_sim_get_cycle(&pio));
+    TEST_ASSERT_EQUAL_UINT64(1, pio_sim_get_cycle(&other));
+    TEST_ASSERT_FALSE(pio_sim_get_pin(&other, 2));
+}
+
+static void test_moving_all_members_leaves_empty_group_idle(void)
+{
+    pio_sim_t other;
+    pio_sim_init(&other);
+    pio_sim_group_t original, moved;
+    pio_sim_t *blocks[] = {&pio, &other};
+    pio_sim_group_init_shared(&original, blocks, 2);
+    pio_sim_group_init(&moved, original.blk, original.count);
+    pio_sim_group_tick(&original);
+    TEST_ASSERT_EQUAL_UINT64(0, pio_sim_get_cycle(&pio));
+    TEST_ASSERT_EQUAL_UINT64(0, pio_sim_get_cycle(&other));
+    pio_sim_group_tick(&moved);
+    TEST_ASSERT_EQUAL_UINT64(1, pio_sim_get_cycle(&pio));
+    TEST_ASSERT_EQUAL_UINT64(1, pio_sim_get_cycle(&other));
+}
+
+static void test_repeated_member_ticks_once(void)
+{
+    pio_sim_t *blocks[] = {&pio, &pio};
+    pio_sim_group_t g;
+    pio_sim_group_init_shared(&g, blocks, 2);
+    pio_sim_group_tick(&g);
+    TEST_ASSERT_EQUAL_UINT64(1, pio_sim_get_cycle(&pio));
+    pio_sim_group_deinit(&g);
+    pio_sim_group_tick(&g);
+    TEST_ASSERT_EQUAL_UINT64(1, pio_sim_get_cycle(&pio));
+}
+
+#if PIO_SIM_HAS_IRQ_PREVNEXT
+static void test_removal_preserves_latest_surviving_level_and_direction(void)
+{
+    pio_sim_t first, last;
+    pio_sim_init(&first);
+    pio_sim_init(&last);
+    pio_sim_t *blocks[] = {&first, &pio, &last};
+    pio_sim_group_t original, moved;
+    /* Initial latches apply in group order, before the first tick. */
+    drive_pin(&first, 4, false);
+    drive_pin(&pio, 4, true);
+    pio_sim_group_init_shared(&original, blocks, 3);
+    TEST_ASSERT_TRUE(pio_sim_get_pin(&last, 4));
+    drive_pin(&first, 4, false);
+    TEST_ASSERT_FALSE(pio_sim_get_pin(&last, 4));
+    drive_pin(&last, 5, false);
+    pio_sim_sm_set_consecutive_pindirs(&last, 0, 5, 1, false);
+    drive_pin(&pio, 5, true);
+    drive_pin(&first, 5, false);
+    TEST_ASSERT_FALSE(pio_sim_get_pin(&last, 5));
+    pio_sim_group_init(&moved, blocks, 1);
+    TEST_ASSERT_TRUE(pio_sim_get_pin(&last, 4));
+    TEST_ASSERT_TRUE(pio_sim_pin_is_pio_output(&last, 5));
+    TEST_ASSERT_TRUE(pio_sim_get_pin(&last, 5));
+}
+
+static void test_irq_ring_closes_when_one_private_block_moves(void)
+{
+    pio_sim_t other;
+    pio_sim_init(&other);
+    pio_sim_t *blocks[] = {&pio, &other};
+    pio_sim_group_t original, moved;
+    pio_sim_group_init(&original, blocks, 2);
+    pio_sim_group_init(&moved, &blocks[1], 1);
+    pio_sim_sm_exec(&pio, 0, pio_sim_encode_irq(false, false, PIO_IRQ_NEXT | 2U));
+    TEST_ASSERT_FALSE(pio_sim_irq_get(&other, 2));
+    TEST_ASSERT_TRUE(pio_sim_irq_get(&pio, 2));
+}
+
+static void test_moving_middle_block_preserves_gpio_slots_and_repairs_irq_ring(void)
+{
+    pio_sim_t middle, last;
+    pio_sim_init(&middle);
+    pio_sim_init(&last);
+    pio_sim_t *blocks[] = {&pio, &middle, &last};
+    pio_sim_group_t original, moved;
+    pio_sim_group_init_shared(&original, blocks, 3);
+    TEST_ASSERT_TRUE(pio_sim_gpio_init(&middle, 1));
+    TEST_ASSERT_TRUE(pio_sim_gpio_init(&last, 2));
+    drive_pin(&middle, 1, true);
+    drive_pin(&last, 2, true);
+    /* A legacy pin that the departing member never drove keeps the most
+     * recent writer, even when it came first in the group. */
+    drive_pin(&last, 4, false);
+    drive_pin(&pio, 4, true);
+    pio_sim_group_init(&moved, &blocks[1], 1);
+    TEST_ASSERT_FALSE(pio_sim_get_pin(&pio, 1));
+    TEST_ASSERT_FALSE(pio_sim_pin_is_pio_output(&pio, 1));
+    TEST_ASSERT_TRUE(pio_sim_get_pin(&pio, 2));
+    TEST_ASSERT_TRUE(pio_sim_get_pin(&pio, 4));
+    TEST_ASSERT_TRUE(pio_sim_gpio_init(&last, 3));
+    TEST_ASSERT_EQUAL_INT(PIO_GPIO_FUNC_PIO2, pio_sim_gpio_get_function(&pio, 3));
+
+    pio_sim_sm_exec(&pio, 0, pio_sim_encode_irq(false, false, PIO_IRQ_NEXT | 2U));
+    pio_sim_sm_exec(&last, 0, pio_sim_encode_irq(false, false, PIO_IRQ_PREV | 3U));
+    TEST_ASSERT_TRUE(pio_sim_irq_get(&last, 2));
+    TEST_ASSERT_TRUE(pio_sim_irq_get(&pio, 3));
+    TEST_ASSERT_FALSE(pio_sim_irq_get(&middle, 2));
+    TEST_ASSERT_FALSE(pio_sim_irq_get(&middle, 3));
+    const uint8_t masks[] = {0, 2};
+    pio_sim_group_enable_sm_mask_in_sync(&original, masks);
+    TEST_ASSERT_TRUE(pio_sim_sm_is_enabled(&last, 1));
+    TEST_ASSERT_FALSE(pio_sim_sm_is_enabled(&middle, 1));
+    pio_sim_group_tick(&original);
+    TEST_ASSERT_EQUAL_UINT64(1, pio_sim_get_cycle(&last));
+    TEST_ASSERT_EQUAL_UINT64(0, pio_sim_get_cycle(&middle));
+}
+
 static void test_group_wires_irq_ring(void)
 {
     /* group_init must wire prev/next so block 0's `irq next` reaches block 1. */
@@ -249,7 +457,16 @@ int main(void)
 {
     UNITY_BEGIN();
     RUN_TEST(test_group_runs_blocks_in_lockstep);
+    RUN_TEST(test_moved_block_stops_driving_previous_mux_and_ticking_there);
+    RUN_TEST(test_moving_between_shared_groups_restores_legacy_latches);
+    RUN_TEST(test_rebuilding_group_with_its_own_list_releases_omitted_members);
+    RUN_TEST(test_group_deinit_restores_private_pads_and_frees_group_storage);
+    RUN_TEST(test_moving_all_members_leaves_empty_group_idle);
+    RUN_TEST(test_repeated_member_ticks_once);
 #if PIO_SIM_HAS_IRQ_PREVNEXT
+    RUN_TEST(test_removal_preserves_latest_surviving_level_and_direction);
+    RUN_TEST(test_irq_ring_closes_when_one_private_block_moves);
+    RUN_TEST(test_moving_middle_block_preserves_gpio_slots_and_repairs_irq_ring);
     RUN_TEST(test_group_wires_irq_ring);
 #endif
     RUN_TEST(test_group_shared_pads);

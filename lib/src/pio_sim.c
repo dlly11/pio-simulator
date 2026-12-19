@@ -51,9 +51,7 @@ static void step_block(pio_sim_t *pio)
         pio_pads_begin(sm);
 
         /* 16.8 divider runs even while the state machine is disabled. */
-        uint32_t div = sm->config.clkdiv_int == 0U
-                           ? (65536U << 8U)
-                           : ((uint32_t)sm->config.clkdiv_int << 8U) | sm->config.clkdiv_frac;
+        uint32_t div = pio_clkdiv_period(&sm->config);
         sm->clk_accum += 256U;
         bool due = sm->clk_accum >= div;
         if (due) {
@@ -188,40 +186,113 @@ uint64_t pio_sim_run_until_tx_drained(pio_sim_t *pio, uint8_t sm, uint64_t max_t
 
 /* ── Multi-PIO group ───────────────────────────────────────────────────────── */
 
-void pio_sim_group_init(pio_sim_group_t *g, pio_sim_t *const *blocks, uint8_t count)
+static void connect_irq_ring(pio_sim_group_t *g)
+{
+#if PIO_SIM_HAS_IRQ_PREVNEXT
+    /* A single remaining block links to itself. */
+    for (uint8_t i = 0; i < g->count; i++) {
+        pio_sim_t *prev = g->blk[(i + g->count - 1U) % g->count];
+        pio_sim_t *next = g->blk[(i + 1U) % g->count];
+        pio_sim_set_irq_neighbors(g->blk[i], prev, next);
+    }
+#else
+    (void)g;
+#endif
+}
+
+static void use_private_pads(pio_sim_t *block)
+{
+    pio_pads_attach(&block->pads_embedded, block, 0);
+    pio_pads_resolve(block->pads);
+}
+
+void pio_sim_group_deinit(pio_sim_group_t *g)
+{
+    for (uint8_t i = 0; i < g->count; i++) {
+        pio_sim_t *block = g->blk[i];
+        block->group = NULL;
+        use_private_pads(block);
+#if PIO_SIM_HAS_IRQ_PREVNEXT
+        pio_sim_set_irq_neighbors(block, NULL, NULL);
+#endif
+    }
+    *g = (pio_sim_group_t){0};
+}
+
+/* Clock order is compact, whereas GPIO function numbers are fixed slots. */
+static void leave_group(pio_sim_t *block)
+{
+    pio_sim_group_t *old = block->group;
+    if (old == NULL) {
+        return;
+    }
+    uint8_t kept = 0;
+    for (uint8_t i = 0; i < old->count; i++) {
+        pio_sim_t *member = old->blk[i];
+        old->blk[i] = NULL;
+        if (member != block) {
+            old->blk[kept++] = member;
+        }
+    }
+    old->count = kept;
+    if (old->shared) {
+        pio_pads_detach(block);
+    }
+    connect_irq_ring(old);
+}
+
+static void init_group(pio_sim_group_t *g, pio_sim_t *const *blocks, uint8_t count, bool shared)
 {
     if (count > PIO_SIM_NUM_PIO) {
         count = PIO_SIM_NUM_PIO;
     }
-    g->count = count;
-    g->shared = false;
+    /* The caller may supply a group's own member array. Copy it before
+     * detaching anything. Only an existing member can establish that the
+     * destination group has already been initialised. */
+    pio_sim_t *members[PIO_SIM_NUM_PIO];
+    bool reusing = false;
     for (uint8_t i = 0; i < count; i++) {
-        pio_sim_t *block = blocks[i];
-        g->blk[i] = block;
-        pio_pads_attach(&block->pads_embedded, block, 0);
-        pio_pads_resolve(block->pads);
+        members[i] = blocks[i];
+        reusing = reusing || members[i]->group == g;
     }
-#if PIO_SIM_HAS_IRQ_PREVNEXT
-    /* Wire the inter-PIO IRQ links into a ring (PIO0->PIO1->...->PIO0). A single
-     * block links to itself, which matches a `prev`/`next` that wraps around. */
+    if (reusing) {
+        pio_sim_group_deinit(g);
+    }
+    *g = (pio_sim_group_t){.shared = shared};
+    if (shared) {
+        pio_pads_init_defaults(&g->pads);
+    }
     for (uint8_t i = 0; i < count; i++) {
-        pio_sim_t *prev = g->blk[(i + count - 1U) % count];
-        pio_sim_t *next = g->blk[(i + 1U) % count];
-        pio_sim_set_irq_neighbors(g->blk[i], prev, next);
+        pio_sim_t *block = members[i];
+        if (block->group == g) {
+            continue; /* A repeated member must only tick once. */
+        }
+        leave_group(block);
+        g->blk[g->count++] = block;
+        block->group = g;
     }
-#endif
+    /* Pad attachment needs the final member count to track three-way writes. */
+    for (uint8_t i = 0; i < g->count; i++) {
+        if (shared) {
+            pio_pads_attach(&g->pads, g->blk[i], i);
+        } else {
+            use_private_pads(g->blk[i]);
+        }
+    }
+    if (shared) {
+        pio_pads_resolve(&g->pads);
+    }
+    connect_irq_ring(g);
+}
+
+void pio_sim_group_init(pio_sim_group_t *g, pio_sim_t *const *blocks, uint8_t count)
+{
+    init_group(g, blocks, count, false);
 }
 
 void pio_sim_group_init_shared(pio_sim_group_t *g, pio_sim_t *const *blocks, uint8_t count)
 {
-    pio_sim_group_init(g, blocks, count);
-    (void)memset(&g->pads, 0, sizeof(g->pads));
-    pio_pads_init_defaults(&g->pads);
-    g->shared = true;
-    for (uint8_t i = 0; i < g->count; i++) {
-        pio_pads_attach(&g->pads, g->blk[i], i);
-    }
-    pio_pads_resolve(&g->pads);
+    init_group(g, blocks, count, true);
 }
 
 void pio_sim_group_tick(pio_sim_group_t *g) { tick_blocks(g->blk, g->count, g->shared); }

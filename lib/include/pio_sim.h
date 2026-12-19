@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /** @file
  * One PIO block and its state machines. Each pio_sim_tick advances one
- * system clock. Use accessors or pio_sim_capture to inspect state. Keep shared
- * pad groups alive for as long as their blocks use them.
+ * system clock. Use accessors or pio_sim_capture to inspect state. Keep groups
+ * alive for as long as their blocks use them.
  * Legacy accessors wrap hardware indices by default. A strict build
  * aborts on invalid indices. Checked setup functions return errors.
  */
@@ -18,7 +18,8 @@ extern "C" {
 
 /* ── Lifecycle ─────────────────────────────────────────────────────────────── */
 
-/** Reset the whole block: clears instruction memory, all SMs, pins, and IRQs. */
+/** Reset the whole block, clearing instruction memory, all SMs, pins and IRQs.
+ * Release a grouped block with pio_sim_group_deinit before resetting it. */
 void pio_sim_init(pio_sim_t *pio);
 
 /** Copy raw words, discarding any past the end of instruction memory.
@@ -165,8 +166,9 @@ bool pio_sim_sm_try_init(pio_sim_t *pio, uint8_t sm, uint8_t initial_pc, const p
 /** Disable the machine, apply config (NULL selects defaults), clear FIFOs
  * and FDEBUG, restart execution and divider, and set the initial PC. */
 void pio_sim_sm_init(pio_sim_t *pio, uint8_t sm, uint8_t initial_pc, const pio_sm_config *c);
-/** Apply configuration without restarting the machine. Changing FIFO join
- * clears both FIFOs. NULL selects defaults. */
+/** Apply configuration without restarting the machine. The elapsed divider
+ * phase is retained modulo the new period. Changing FIFO join clears both
+ * FIFOs. NULL selects defaults. */
 void pio_sim_sm_set_config(pio_sim_t *pio, uint8_t sm, const pio_sm_config *c);
 
 /** Read the current SM configuration by value. */
@@ -362,15 +364,22 @@ uint64_t pio_sim_run_until_tx_empty(pio_sim_t *pio, uint8_t sm, uint64_t max_tic
  * elapsed ticks. Use with a loop that stalls after sending its final word. */
 uint64_t pio_sim_run_until_tx_drained(pio_sim_t *pio, uint8_t sm, uint64_t max_ticks);
 
-/** Initialise a group from `count` (1..PIO_SIM_NUM_PIO) already-initialised
- * blocks with their private pads. This detaches them from any previous
- * shared pads. On RP2350 it also connects the IRQ ring. */
+/** Group 1..PIO_SIM_NUM_PIO initialised blocks with private pads. Duplicate
+ * members tick once. Moving a block removes it from its former group and
+ * reconnects the remaining RP2350 IRQ ring. Change membership between ticks.
+ * Keep the group alive until all members move or pio_sim_group_deinit runs. */
 void pio_sim_group_init(pio_sim_group_t *g, pio_sim_t *const *blocks, uint8_t count);
 
-/** Create fresh shared pads and connect the IRQ ring. Blocks retain their
- * output latches and input pipelines. For conflicting initial writes the
- * last block wins. Configure pulls, functions and external drivers after joining. */
+/** Group blocks as in pio_sim_group_init, with fresh shared pads. Blocks
+ * retain their output latches and input pipelines. For conflicting initial
+ * writes the last block wins. Configure pulls, functions and external drivers
+ * after joining. */
 void pio_sim_group_init_shared(pio_sim_group_t *g, pio_sim_t *const *blocks, uint8_t count);
+
+/** Return all members to standalone operation with their private pads.
+ * Call before resetting individual members or reusing group storage with
+ * an entirely different set of blocks. */
+void pio_sim_group_deinit(pio_sim_group_t *g);
 
 /** Advance every block in the group by one system clock (lockstep). */
 void pio_sim_group_tick(pio_sim_group_t *g);
@@ -379,7 +388,8 @@ void pio_sim_group_tick(pio_sim_group_t *g);
 void pio_sim_group_run(pio_sim_group_t *g, uint64_t n);
 
 /** Start machines across the group in phase. masks[i] selects machines
- * on block i. Equal dividers run in lockstep. */
+ * on the ith current member, skipping blocks that have left the group.
+ * Equal dividers run in lockstep. */
 void pio_sim_group_enable_sm_mask_in_sync(pio_sim_group_t *g, const uint8_t *masks);
 
 /* ── DMA data requests ─────────────────────────────────────────────────────────

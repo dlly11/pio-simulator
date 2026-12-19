@@ -21,11 +21,10 @@ int main()
         return 1;
     }
     pio_vcd_t writer;
-    const auto hz = pio_clk_sys_hz(&chip.clk);
     auto *stream = std::tmpfile();
     if (!stream) {
         return 1;
     }
-    const bool ok = pio_vcd_begin(&writer, stream, hz, 1, 1) && pio_vcd_end(&writer);
+    const bool ok = pio_vcd_begin_clock(&writer, stream, &chip.clk, 1, 1) && pio_vcd_end(&writer);
     return std::fclose(stream) == 0 && ok ? 0 : 1;
 }

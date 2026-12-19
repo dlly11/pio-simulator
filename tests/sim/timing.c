@@ -372,6 +372,47 @@ static void test_clkdiv_freeruns_while_disabled(void)
     TEST_ASSERT_EQUAL_UINT32(0U, pio.sm[0].x);
 }
 
+static void test_smaller_divider_does_not_replay_elapsed_periods(void)
+{
+    const uint16_t nop = pio_sim_encode_nop();
+    pio_sim_load(&pio, 0, &nop, 1);
+    sm_config_set_wrap(&cfg, 0, 0);
+    sm_config_set_clkdiv_int_frac(&cfg, 10, 0);
+    pio_sim_sm_init(&pio, 0, 0, &cfg);
+    pio_sim_run(&pio, 8);
+
+    sm_config_set_clkdiv_int_frac(&cfg, 2, 0);
+    pio_sim_sm_set_config(&pio, 0, &cfg);
+    pio_sim_sm_set_enabled(&pio, 0, true);
+    for (unsigned tick = 1; tick <= 8; tick++) {
+        pio_sim_tick(&pio);
+        TEST_ASSERT_EQUAL_INT(tick % 2U ? PIO_STEP_IDLE : PIO_STEP_COMMIT, pio.sm[0].step);
+    }
+}
+
+static void test_live_divider_change_keeps_fractional_phase(void)
+{
+    const uint16_t nop = pio_sim_encode_nop();
+    sm_config_set_clkdiv_int_frac(&cfg, 0, 0); /* 65536 */
+    load_prog(&nop, 1);
+    pio_sim_run(&pio, 8);
+    /* Eight clocks leave half a clock towards the next 2.5-clock period. */
+    sm_config_set_clkdiv_int_frac(&cfg, 2, 128);
+    pio_sim_sm_set_config(&pio, 0, &cfg);
+    for (unsigned tick = 1; tick <= 5; tick++) {
+        pio_sim_tick(&pio);
+        bool due = tick == 2U || tick == 5U;
+        TEST_ASSERT_EQUAL_INT(due ? PIO_STEP_COMMIT : PIO_STEP_IDLE, pio.sm[0].step);
+    }
+    /* Increasing the divisor preserves that half clock too. */
+    sm_config_set_clkdiv_int_frac(&cfg, 3, 128);
+    pio_sim_sm_set_config(&pio, 0, &cfg);
+    pio_sim_run(&pio, 2);
+    TEST_ASSERT_EQUAL_INT(PIO_STEP_IDLE, pio.sm[0].step);
+    pio_sim_tick(&pio);
+    TEST_ASSERT_EQUAL_INT(PIO_STEP_COMMIT, pio.sm[0].step);
+}
+
 static void test_unwritten_fetch_is_flagged(void)
 {
     const uint16_t prog[] = {pio_sim_encode_set(PIO_DST_X, 1)};
@@ -446,6 +487,8 @@ int main(void)
     RUN_TEST(test_clkdiv_restart_realigns_sms);
     RUN_TEST(test_sm_clkdiv_restart_resets_one_sm);
     RUN_TEST(test_clkdiv_freeruns_while_disabled);
+    RUN_TEST(test_smaller_divider_does_not_replay_elapsed_periods);
+    RUN_TEST(test_live_divider_change_keeps_fractional_phase);
     RUN_TEST(test_unwritten_fetch_is_flagged);
     return UNITY_END();
 }

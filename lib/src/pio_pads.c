@@ -80,6 +80,26 @@ static uint64_t pads_input_view(const pio_pads_t *p)
 /* Both pull bits select a weak hold of the last sampled wire level. */
 void pio_pads_update_keeper(pio_pads_t *p) { p->keep_state = pio_pads_live(p); }
 
+static inline void write_legacy(pio_sim_t *pio, uint64_t levels, uint64_t dirs)
+{
+    pio_pads_t *pads = pio->pads;
+    pads->legacy_levels = merge(pads->legacy_levels, pio->pin_levels, levels);
+    pads->legacy_dirs = merge(pads->legacy_dirs, pio->pin_dirs, dirs);
+#if PIO_SIM_NUM_PIO > 2
+    /* If one of three blocks moves, its two peers may have written the
+     * same pin in either order. Remember their latest writes separately. */
+    if (pads->owner_count > 1U && pio->group->count == 3U && (levels | dirs) != 0U) {
+        for (uint8_t i = 0; i < pads->owner_count; i++) {
+            pio_sim_t *other = pads->owners[i];
+            if (other != NULL && other != pio) {
+                other->peer_levels = merge(other->peer_levels, pio->pin_levels, levels);
+                other->peer_dirs = merge(other->peer_dirs, pio->pin_dirs, dirs);
+            }
+        }
+    }
+#endif
+}
+
 /* Restore each latch independently. An unwritten bit must not override
  * another block's low level or input direction when joining a group. */
 void pio_pads_attach(pio_pads_t *pads, pio_sim_t *pio, uint8_t slot)
@@ -87,8 +107,38 @@ void pio_pads_attach(pio_pads_t *pads, pio_sim_t *pio, uint8_t slot)
     pio->pads = pads;
     pads->owners[slot] = pio;
     pads->owner_count = (uint8_t)(slot + 1U);
-    pads->legacy_levels = merge(pads->legacy_levels, pio->pin_levels, pio->level_writes);
-    pads->legacy_dirs = merge(pads->legacy_dirs, pio->pin_dirs, pio->dir_writes);
+#if PIO_SIM_NUM_PIO > 2
+    pio->peer_levels = pads->legacy_levels;
+    pio->peer_dirs = pads->legacy_dirs;
+#endif
+    write_legacy(pio, pio->level_writes, pio->dir_writes);
+}
+
+void pio_pads_detach(pio_sim_t *pio)
+{
+    pio_pads_t *pads = pio->pads;
+    for (uint8_t i = 0; i < pads->owner_count; i++) {
+        if (pads->owners[i] == pio) {
+            /* Keep the FUNCSEL numbers of the remaining blocks stable. */
+            pads->owners[i] = NULL;
+            break;
+        }
+    }
+    while (pads->owner_count != 0U && pads->owners[pads->owner_count - 1U] == NULL) {
+        pads->owner_count--;
+    }
+    /* The tick list already contains only the remaining blocks. */
+    const pio_sim_group_t *group = pio->group;
+    const pio_sim_t *remaining = group->blk[0];
+    pads->legacy_levels = remaining == NULL ? 0 : remaining->pin_levels;
+    pads->legacy_dirs = remaining == NULL ? 0 : remaining->pin_dirs;
+#if PIO_SIM_NUM_PIO > 2
+    if (group->count == 2U) {
+        pads->legacy_levels = pio->peer_levels;
+        pads->legacy_dirs = pio->peer_dirs;
+    }
+#endif
+    pio_pads_resolve(pads);
 }
 
 void pio_pads_init_defaults(pio_pads_t *p)
@@ -106,8 +156,14 @@ void pio_pads_resolve(pio_pads_t *p)
 {
     p->pin_dirs = p->legacy_dirs & p->legacy_mask;
     p->pin_levels = p->legacy_levels & p->legacy_mask;
+    if (p->legacy_mask == UINT64_MAX) {
+        return;
+    }
     for (uint8_t i = 0; i < p->owner_count; i++) {
         const pio_sim_t *block = p->owners[i];
+        if (block == NULL) {
+            continue;
+        }
         uint64_t mask = p->pio_func_mask[i] & ~p->legacy_mask;
         p->pin_dirs |= block->pin_dirs & mask;
         p->pin_levels |= block->pin_levels & mask;
@@ -168,9 +224,7 @@ void pio_pads_commit(pio_sim_t *pio, uint8_t sm_mask)
     }
     pio->level_writes |= levels;
     pio->dir_writes |= dirs;
-    pio_pads_t *pads = pio->pads;
-    pads->legacy_levels = merge(pads->legacy_levels, pio->pin_levels, levels);
-    pads->legacy_dirs = merge(pads->legacy_dirs, pio->pin_dirs, dirs);
+    write_legacy(pio, levels, dirs);
 }
 
 void pio_sim_sm_set_consecutive_pindirs(pio_sim_t *pio, uint8_t sm, uint8_t base, uint8_t count,
@@ -183,7 +237,7 @@ void pio_sim_sm_set_consecutive_pindirs(pio_sim_t *pio, uint8_t sm, uint8_t base
     }
     pio->dir_writes |= mask;
     pio->pin_dirs = merge(pio->pin_dirs, is_out ? mask : 0U, mask);
-    pio->pads->legacy_dirs = merge(pio->pads->legacy_dirs, pio->pin_dirs, mask);
+    write_legacy(pio, 0, mask);
     pio_pads_resolve(pio->pads);
 }
 
@@ -286,7 +340,9 @@ bool pio_sim_pin_is_pio_output(const pio_sim_t *pio, uint8_t pin)
     const pio_pads_t *p = pio->pads;
     uint64_t routes = p->legacy_mask;
     for (uint8_t i = 0; i < p->owner_count; i++) {
-        routes |= p->pio_func_mask[i];
+        if (p->owners[i] != NULL) {
+            routes |= p->pio_func_mask[i];
+        }
     }
 #if PIO_SIM_HAS_PAD_ISO
     routes &= ~p->pad_iso;

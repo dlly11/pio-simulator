@@ -15,7 +15,8 @@ cmake --build build
 
 Open `trace.vcd` in a waveform viewer such as GTKWave. Watch the first
 `pull` stall, the host supply a word, then GPIO 0 pulse high for three clocks.
-Omit the filename to stream VCD to standard output.
+The example uses `pio_vcd_begin_clock` to retain the exact system frequency
+when you change the clock tree. Omit the filename to stream VCD to standard output.
 
 | Program | What it checks |
 | --- | --- |

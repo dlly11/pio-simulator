@@ -469,13 +469,88 @@ static void test_vcd_timestamps_and_values(void)
     check_vcd(150000000, "#6667\n1p0", "#13333\n0p0");
 }
 
+static void check_clock_timestamp(pio_clk_tree_t clock, uint64_t cycle, const char *expected)
+{
+    FILE *f = tmpfile();
+    TEST_ASSERT_NOT_NULL(f);
+    pio_vcd_t vcd;
+    TEST_ASSERT_TRUE(pio_vcd_begin_clock(&vcd, f, &clock, 0, 0));
+    pio_clk_init_default(&clock); /* The writer keeps the rate captured at open. */
+    pio_sim_snapshot_t sample = {.cycle = cycle};
+    TEST_ASSERT_TRUE(pio_vcd_write(&vcd, &sample));
+    TEST_ASSERT_TRUE(pio_vcd_end(&vcd));
+    TEST_ASSERT_EQUAL_INT(0, fseek(f, 0, SEEK_SET));
+    char line[128];
+    do {
+        TEST_ASSERT_NOT_NULL(fgets(line, sizeof(line), f));
+    } while (line[0] != '#');
+    TEST_ASSERT_EQUAL_INT(0, fclose(f));
+    TEST_ASSERT_EQUAL_STRING(expected, line);
+}
+
+static void test_vcd_retains_fractional_clock_frequency(void)
+{
+    pio_clk_tree_t clock;
+    pio_clk_init_default(&clock);
+    clock.bypass_pll = true;
+    clock.clksys_div_int = 8192;
+    /* 12 MHz / 8192 is 1464.84375 Hz. Rounding to 1465 loses almost 1 ms. */
+    check_clock_timestamp(clock, 12000, "#8192000000000\n");
+#if PIO_SIM_PIO_VERSION == 0
+    clock.xosc_hz = 1000000;
+    clock.clksys_div_int = 16000000;
+    TEST_ASSERT_EQUAL_UINT64(0, pio_clk_sys_hz(&clock));
+    check_clock_timestamp(clock, 1, "#16000000000000\n");
+#endif
+}
+
+static void test_vcd_long_trace_with_fractional_pll_and_divider(void)
+{
+    pio_clk_tree_t clock;
+    pio_clk_init_default(&clock);
+    clock.xosc_hz = 11999999;
+    clock.pll_fbdiv = 123;
+    clock.pll_postdiv1 = 6;
+    clock.clksys_div_int = 2;
+    clock.clksys_div_frac = 1;
+    /* Round cycles * 10^12 * 12 * (2 + 1/scale) / (11999999 * 123) only once. */
+#if PIO_SIM_PIO_VERSION == 0
+    check_clock_timestamp(clock, UINT64_C(900000000000000), "#14662729880430742068\n");
+#else
+    check_clock_timestamp(clock, UINT64_C(900000000000000), "#14634259210661082596\n");
+#endif
+}
+
+static void test_vcd_fractional_timestamp_overflow(void)
+{
+    pio_clk_tree_t clock;
+    pio_clk_init_default(&clock);
+    clock.bypass_pll = true;
+    clock.clksys_div_int = 8192;
+    FILE *f = tmpfile();
+    TEST_ASSERT_NOT_NULL(f);
+    pio_vcd_t vcd;
+    TEST_ASSERT_TRUE(pio_vcd_begin_clock(&vcd, f, &clock, 0, 0));
+    /* Last full cycle before UINT64_MAX picoseconds at 12 MHz / 8192. */
+    pio_sim_snapshot_t sample = {.cycle = UINT64_C(27021597764)};
+    TEST_ASSERT_TRUE(pio_vcd_write(&vcd, &sample));
+    sample.cycle++;
+    TEST_ASSERT_FALSE(pio_vcd_write(&vcd, &sample));
+    TEST_ASSERT_FALSE(pio_vcd_end(&vcd));
+    TEST_ASSERT_EQUAL_INT(0, fclose(f));
+}
+
 static void test_vcd_errors(void)
 {
     FILE *f = tmpfile();
     TEST_ASSERT_NOT_NULL(f);
     pio_vcd_t vcd;
     pio_sim_snapshot_t sample = {0};
+    pio_clk_tree_t invalid = {0};
+    TEST_ASSERT_FALSE(pio_vcd_begin_clock(&vcd, f, NULL, 1, 1));
+    TEST_ASSERT_FALSE(pio_vcd_begin_clock(&vcd, f, &invalid, 1, 1));
     TEST_ASSERT_FALSE(pio_vcd_begin(&vcd, f, 0, 1, 1));
+    TEST_ASSERT_FALSE(pio_vcd_begin(&vcd, f, UINT64_C(1) + UINT32_MAX, 1, 1));
     TEST_ASSERT_TRUE(pio_vcd_begin(&vcd, f, 125000000, 1, 1));
     TEST_ASSERT_TRUE(pio_vcd_write(&vcd, &sample));
     TEST_ASSERT_FALSE(pio_vcd_write(&vcd, &sample));
@@ -510,6 +585,9 @@ int main(void)
     RUN_TEST(test_dma_breakpoint_observes_repeating_channel);
 #endif
     RUN_TEST(test_vcd_timestamps_and_values);
+    RUN_TEST(test_vcd_retains_fractional_clock_frequency);
+    RUN_TEST(test_vcd_long_trace_with_fractional_pll_and_divider);
+    RUN_TEST(test_vcd_fractional_timestamp_overflow);
     RUN_TEST(test_vcd_errors);
     return UNITY_END();
 }

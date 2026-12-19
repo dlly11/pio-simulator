@@ -28,6 +28,13 @@ static inline uint8_t pio_checked_index(uint8_t index, uint8_t count)
 
 #define SM_IDX(sm) pio_checked_index((sm), PIO_SIM_NUM_SM)
 
+/* Divider and elapsed phase both use units of 1/256 of a system clock. */
+static inline uint32_t pio_clkdiv_period(const pio_sm_config *config)
+{
+    return config->clkdiv_int == 0U ? (65536U << 8U)
+                                    : ((uint32_t)config->clkdiv_int << 8U) | config->clkdiv_frac;
+}
+
 typedef struct {
     uint8_t delay;
     uint8_t side_val;
@@ -49,6 +56,7 @@ void pio_trace_cycle(const pio_sim_t *pio);
 uint64_t pio_pads_live(const pio_pads_t *p);
 void pio_pads_chip_drive(const pio_pads_t *p, uint64_t *oe_out, uint64_t *lvl_out);
 void pio_pads_attach(pio_pads_t *pads, pio_sim_t *pio, uint8_t slot);
+void pio_pads_detach(pio_sim_t *pio);
 void pio_pads_init_defaults(pio_pads_t *p);
 void pio_pads_apply_funcsel(pio_pads_t *p);
 void pio_pads_resolve(pio_pads_t *p);

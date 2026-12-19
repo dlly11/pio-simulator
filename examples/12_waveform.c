@@ -14,7 +14,7 @@ int main(int argc, char **argv)
     FILE *file = argc == 2 ? fopen(argv[1], "w") : stdout;
     CHECK(file != NULL);
     pio_vcd_t writer;
-    CHECK(pio_vcd_begin(&writer, file, pio_clk_sys_hz(&clk), 1, 1));
+    CHECK(pio_vcd_begin_clock(&writer, file, &clk, 1, 1));
     pio_sim_snapshot_t initial;
     pio_sim_capture(&pio, &initial);
     CHECK(pio_vcd_write(&writer, &initial));

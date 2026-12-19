@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.21)
 set(CONSUMER_LANGUAGES "C;CXX" CACHE STRING "Languages to test with the installed package")
 project(pio_sim_consumer LANGUAGES ${CONSUMER_LANGUAGES})
 
-find_package(pio_sim 0.4 CONFIG REQUIRED)
+find_package(pio_sim 0.5 CONFIG REQUIRED)
 
 # Keep negative lookups separate so they cannot clear the cached pio_sim_DIR.
 function(expect_incompatible version)
@@ -18,6 +18,8 @@ expect_incompatible(0.2.2)
 expect_incompatible(0.2.2 EXACT)
 expect_incompatible(0.3.0)
 expect_incompatible(0.3.0 EXACT)
+expect_incompatible(0.4.0)
+expect_incompatible(0.4.0 EXACT)
 math(EXPR next_patch "${pio_sim_VERSION_PATCH} + 1")
 expect_incompatible("${pio_sim_VERSION_MAJOR}.${pio_sim_VERSION_MINOR}.${next_patch}")
 

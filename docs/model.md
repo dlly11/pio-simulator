@@ -10,6 +10,12 @@ and dividers. On RP2040, the `clk_sys` divider must be 1 or at least 2.
 This restriction does not apply to state machine dividers. Time conversions
 use the full ratio, saturating at `UINT64_MAX`.
 
+For waveforms, `pio_vcd_begin_clock` captures the clock tree's exact rate
+when the file starts. It rounds each absolute cycle time to the nearest
+picosecond. Passing `pio_clk_sys_hz` to `pio_vcd_begin` rounds the rate to
+whole hertz first, which can shift timestamps over a long capture. Both
+writers report an error if a timestamp exceeds `UINT64_MAX` picoseconds.
+
 ## Order within a tick
 
 1. Apply scheduled pin events for the current cycle, starting at cycle zero.
@@ -56,6 +62,10 @@ An old interrupt flag cannot trigger this breakpoint.
 - `pio_sim_sm_restart` clears ISR, shift counters, pending execution, delays,
   stalls and sticky writes. It marks OSR empty and preserves its contents,
   PC, X/Y, FIFOs, debug flags and divider phase.
+- `pio_sim_sm_set_config` preserves elapsed divider phase modulo the new
+  period. For example, changing the divider from 10 to 2.5 after eight
+  clocks leaves half a clock of phase. The next enable comes two clocks
+  later. Use `pio_sim_sm_clkdiv_restart` to start with zero phase.
 - `pio_sim_sm_init` disables the machine, applies configuration, clears
   FIFOs and debug flags, restarts execution and divider phase, and sets the
   starting PC. `NULL` selects SDK defaults. `pio_sim_init` resets the block.
@@ -119,10 +129,22 @@ the interrupt and hook until a null trigger.
 
 ## Instance lifetime and ownership
 
-Keep initialised instances at stable addresses. A shared group, attached
-blocks, DMA buffers, stimulus arrays and callback contexts must outlive
-their use. The caller owns buffer bounds and ring alignment. Independent
-instances can run concurrently. Synchronise access to a shared instance.
+Keep initialised instances at stable addresses. Groups, attached blocks,
+DMA buffers, stimulus arrays and callback contexts must outlive their use.
+The caller owns buffer bounds and ring alignment. Independent instances
+can run concurrently. Synchronise access to a shared instance.
+
+Move a block between ticks by including it in a new `pio_sim_group_init`
+or `pio_sim_group_init_shared` call. The old group stops ticking it and
+reconnects the remaining RP2350 IRQ neighbours. The other blocks keep their
+GPIO function numbers. Group enable masks follow the remaining blocks in
+their original order. On pins accepting writes from any PIO, the latest
+level and direction from the remaining blocks apply independently. An empty
+group can safely be ticked.
+
+Call `pio_sim_group_deinit` to return every member to its private pads
+before resetting individual members, discarding the group while keeping its
+blocks, or reusing the same group storage with a disjoint set of blocks.
 
 ## References
 

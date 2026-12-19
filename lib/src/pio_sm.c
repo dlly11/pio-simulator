@@ -278,6 +278,12 @@ void pio_sim_sm_set_config(pio_sim_t *pio, uint8_t sm, const pio_sm_config *c)
     if (!next.out_sticky) {
         s->sticky_mask = 0;
     }
+    /* Keep the elapsed phase. Whole periods of a shorter divider have
+     * already passed and must never generate catch-up pulses. */
+    uint32_t period = pio_clkdiv_period(&next);
+    if (s->clk_accum >= period) {
+        s->clk_accum %= period;
+    }
     s->config = next;
 }
 

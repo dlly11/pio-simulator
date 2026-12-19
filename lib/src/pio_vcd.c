@@ -1,28 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 #include "pio_vcd.h"
+#include "pio_clk_internal.h"
 
 #include <inttypes.h>
 
 static bool selected(uint64_t mask, uint8_t i) { return (mask & (UINT64_C(1) << i)) != 0U; }
-
-/* Split at whole seconds and then nanoseconds to avoid overflowing the
- * fractional product even for a 32-bit clock rate. */
-static bool time_ps(uint64_t cycle, uint64_t hz, uint64_t *result)
-{
-    if (hz == 0U || hz > UINT32_MAX) {
-        return false;
-    }
-    uint64_t seconds = cycle / hz;
-    uint64_t fraction = (cycle % hz) * UINT64_C(1000000000);
-    uint64_t remainder = (fraction % hz) * 1000U;
-    uint64_t ps = ((fraction / hz) * 1000U) + ((remainder + (hz / 2U)) / hz);
-    const uint64_t second = UINT64_C(1000000000000);
-    if (seconds > (UINT64_MAX - ps) / second) {
-        return false;
-    }
-    *result = (seconds * second) + ps;
-    return true;
-}
 
 static void write_bits(FILE *stream, uint32_t value, unsigned width)
 {
@@ -70,13 +52,17 @@ static void sm_signals(FILE *stream, uint8_t index, const pio_sm_snapshot_t *val
     }
 }
 
-bool pio_vcd_begin(pio_vcd_t *writer, FILE *stream, uint64_t hz, uint64_t pin_mask, uint8_t sm_mask)
+static bool begin(pio_vcd_t *writer, FILE *stream, pio_clk_ratio_t rate, uint64_t pin_mask,
+                  uint8_t sm_mask)
 {
-    if (writer == NULL || stream == NULL || hz == 0U || hz > UINT32_MAX ||
-        sm_mask >= (1U << PIO_SIM_NUM_SM)) {
+    if (writer == NULL || stream == NULL || rate.num == 0U || sm_mask >= (1U << PIO_SIM_NUM_SM)) {
         return false;
     }
-    *writer = (pio_vcd_t){.stream = stream, .hz = hz, .pin_mask = pin_mask, .sm_mask = sm_mask};
+    *writer = (pio_vcd_t){.stream = stream,
+                          .hz = rate.num,
+                          .hz_den = rate.den,
+                          .pin_mask = pin_mask,
+                          .sm_mask = sm_mask};
     (void)fputs("$timescale 1 ps $end\n$scope module pio $end\n$var wire 8 irq irq $end\n", stream);
     for (uint8_t pin = 0; pin < PIO_SIM_NUM_PINS; pin++) {
         if (selected(pin_mask, pin)) {
@@ -95,6 +81,17 @@ bool pio_vcd_begin(pio_vcd_t *writer, FILE *stream, uint64_t hz, uint64_t pin_ma
     return !writer->failed;
 }
 
+bool pio_vcd_begin(pio_vcd_t *writer, FILE *stream, uint64_t hz, uint64_t pin_mask, uint8_t sm_mask)
+{
+    return hz <= UINT32_MAX && begin(writer, stream, (pio_clk_ratio_t){hz, 1}, pin_mask, sm_mask);
+}
+
+bool pio_vcd_begin_clock(pio_vcd_t *writer, FILE *stream, const pio_clk_tree_t *clock,
+                         uint64_t pin_mask, uint8_t sm_mask)
+{
+    return clock != NULL && begin(writer, stream, pio_clk_sys_ratio(clock), pin_mask, sm_mask);
+}
+
 static void pin_change(pio_vcd_t *writer, uint8_t pin, char id, uint64_t value, uint64_t previous)
 {
     if (!writer->started || selected(value ^ previous, pin)) {
@@ -108,9 +105,10 @@ bool pio_vcd_write(pio_vcd_t *writer, const pio_sim_snapshot_t *sample)
         return false;
     }
     uint64_t ps;
+    pio_clk_ratio_t rate = {writer->hz, writer->hz_den};
     const pio_sim_snapshot_t *prev = &writer->previous;
     if (sample == NULL || (writer->started && sample->cycle <= prev->cycle) ||
-        !time_ps(sample->cycle, writer->hz, &ps)) {
+        !pio_clk_time_ps(sample->cycle, rate, &ps)) {
         writer->failed = true;
         return false;
     }
