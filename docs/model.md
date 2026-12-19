@@ -53,9 +53,22 @@ for that value. An invalid event list leaves the previous schedule intact.
 `pio_sim_run_until` watches one block. On a chip, use `pio_chip_run_until`
 to watch one block or `pio_chip_run_until_any` to watch several. Conditions
 are checked in array order before the first tick and after each complete
-tick. A chip run can stop on `PIO_BREAK_DMA_COMPLETE` when a channel finishes
+tick. `PIO_BREAK_PIN_CHANGE` compares each watched pin with its level on
+that block's pads at the start of the run, even when blocks have private
+pads. A chip run can stop on `PIO_BREAK_DMA_COMPLETE` when a channel finishes
 a block during that run, including quiet and self-triggered transfers.
 An old interrupt flag cannot trigger this breakpoint.
+
+`PIO_BREAK_EXECUTE` matches a fetched attempt, including stall retries.
+`PIO_BREAK_COMMIT` waits for completion of a fetched word. Both require
+a fresh clock. See [source breakpoints](design/debugging.md) for the
+difference between a PC hit and an executed instruction.
+
+Use [clock records](design.md) to keep the clocked action separate from
+the state after callbacks. The [chip recorder](design/dma-trace.md)
+also records FIFO levels before and after arbitration. Apply
+[scheduled host actions](design/host.md) before the corresponding tick.
+The same guide explains GPIO contention and rolling trace history.
 
 ## State and stalls
 
@@ -141,6 +154,14 @@ GPIO function numbers. Group enable masks follow the remaining blocks in
 their original order. On pins accepting writes from any PIO, the latest
 level and direction from the remaining blocks apply independently. An empty
 group can safely be ticked.
+
+The DMA controller set up by `pio_chip_init` keeps slot `n` assigned to
+`chip.blocks[n]`. While a block is outside `chip.grp`, channels using its
+FIFOs or DREQs stay busy with their addresses and counts unchanged. They
+resume when the block rejoins, or you can abort them. Other channels keep
+running. `pio_dma_channel_try_configure` rejects requests that depend on an
+absent block. A controller wired explicitly with `pio_dma_init` keeps its
+connections across group changes.
 
 Call `pio_sim_group_deinit` to return every member to its private pads
 before resetting individual members, discarding the group while keeping its

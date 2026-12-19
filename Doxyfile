@@ -9,6 +9,11 @@ JAVADOC_AUTOBRIEF      = YES
 TYPEDEF_HIDES_STRUCT   = YES
 INPUT                  = README.md CONTRIBUTING.md CHANGELOG.md \
                          docs/model.md docs/assembler.md examples/README.md \
+                         docs/design.md docs/design/debugging.md \
+                         docs/design/cli.md docs/design/dma-trace.md \
+                         docs/design/protocols.md docs/design/constants.md \
+                         docs/design/profiling.md docs/design/host.md \
+                         docs/design/logic.md \
                          tests/hardware/README.md lib/include lib/config
 FILE_PATTERNS          = *.h
 # A bare filename also matches the example and hardware guides in Doxygen 1.9.

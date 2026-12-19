@@ -136,15 +136,43 @@ static void test_assemble_directives_and_apply(void)
 #endif
 }
 
-/* pioasm 2.1 emits sm_config_set_clkdiv_int_frac(&c, 2, 128). */
+static void check_clock_div(const char *literal, uint16_t integer, uint8_t fraction)
+{
+    char source[96];
+    (void)snprintf(source, sizeof source, ".program s\n.clock_div %s\nnop\n", literal);
+    pio_program_t p;
+    TEST_ASSERT_TRUE_MESSAGE(pio_asm_assemble(source, NULL, &p), literal);
+    pio_sm_config fresh;
+    TEST_ASSERT_TRUE(pio_asm_get_program_config(&p, 0, &fresh));
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(integer, fresh.clkdiv_int, literal);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(fraction, fresh.clkdiv_frac, literal);
+
+    pio_sm_config existing = pio_get_default_sm_config();
+    sm_config_set_clkdiv_int_frac(&existing, 8, 128);
+    pio_sim_sm_set_config(&pio, 0, &existing);
+    pio_asm_apply_program_config(&pio, 0, &p);
+    pio_sm_config applied = pio_sim_sm_get_config(&pio, 0);
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(integer, applied.clkdiv_int, literal);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(fraction, applied.clkdiv_frac, literal);
+}
+
 static void test_clock_div_uses_pioasm_fraction(void)
 {
+    check_clock_div("2.502", 2, 128);
+    /* Just below and above the rounding threshold for the first 1/256 step. */
+    check_clock_div("1.0039061903953552", 1, 0);
+    check_clock_div("1.0039061903953553", 1, 1);
+}
+
+static void test_clock_div_checks_single_precision_limits(void)
+{
+    check_clock_div("0.99999999", 1, 0);
+    check_clock_div("65535.9980468749999", 65535, 255);
     pio_program_t p;
-    TEST_ASSERT_TRUE_MESSAGE(pio_asm_assemble(".program s\n.clock_div 2.502\nnop\n", NULL, &p),
-                             p.error);
-    pio_asm_apply_program_config(&pio, 0, &p);
-    TEST_ASSERT_EQUAL_UINT16(2U, pio_sim_sm_get_config(&pio, 0).clkdiv_int);
-    TEST_ASSERT_EQUAL_UINT8(128U, pio_sim_sm_get_config(&pio, 0).clkdiv_frac);
+    TEST_ASSERT_FALSE(
+        pio_asm_assemble(".program s\n.clock_div 0.9999999701976776\nnop\n", NULL, &p));
+    TEST_ASSERT_FALSE(pio_asm_assemble(".program s\n.clock_div 65535.998046875\nnop\n", NULL, &p));
+    TEST_ASSERT_FALSE(pio_asm_assemble(".program s\n.clock_div 65536\nnop\n", NULL, &p));
 }
 
 #if PIO_SIM_HAS_IRQ_STATUS && PIO_SIM_HAS_IRQ_PREVNEXT
@@ -397,6 +425,7 @@ int main(void)
     RUN_TEST(test_assemble_comments_and_binary);
     RUN_TEST(test_assemble_directives_and_apply);
     RUN_TEST(test_clock_div_uses_pioasm_fraction);
+    RUN_TEST(test_clock_div_checks_single_precision_limits);
 #if PIO_SIM_HAS_IRQ_STATUS && PIO_SIM_HAS_IRQ_PREVNEXT
     RUN_TEST(test_mov_status_irq_next_prev_directive);
 #endif

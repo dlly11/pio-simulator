@@ -205,10 +205,12 @@ typedef struct pio_dma {
     uint32_t intf[PIO_SIM_DMA_NUM_IRQS]; /**< per-line force               */
     uint8_t high_next;                   /**< Next high-priority slot within this round. */
     uint8_t rr_next;                     /**< round-robin arbitration seat */
+    const pio_sim_group_t *pio_group; /**< Required group for chip DMA, NULL for explicit wiring. */
 } pio_dma_t;
 
 /** Attach the controller to `pio_count` PIO blocks (slot n serves the DREQs
- * and FIFO endpoints with pio_index n). All channels reset disabled. */
+ * and FIFO endpoints with pio_index n). These explicit connections follow
+ * the blocks across group changes. All channels reset disabled. */
 void pio_dma_init(pio_dma_t *d, pio_sim_t *const *pios, uint8_t pio_count);
 
 /** The pico-sdk-shaped default config (returned by value, like
@@ -227,7 +229,8 @@ void pio_dma_channel_configure(pio_dma_t *d, uint8_t ch, const dma_channel_confi
                                pio_dma_addr_t write_addr, pio_dma_addr_t read_addr,
                                uint32_t trans_count, bool trigger);
 /** Validate indices, endpoint roles, pacing and transfer mode before changing
- * an idle channel. The caller remains responsible for host buffer bounds. */
+ * an idle channel. Chip DMA rejects FIFO endpoints and requests from blocks
+ * outside the chip group. The caller remains responsible for host buffer bounds. */
 bool pio_dma_channel_try_configure(pio_dma_t *d, uint8_t ch, const dma_channel_config *c,
                                    pio_dma_addr_t write_addr, pio_dma_addr_t read_addr,
                                    uint32_t trans_count, bool trigger);

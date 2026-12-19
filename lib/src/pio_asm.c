@@ -47,7 +47,7 @@ static char *strip_public(char *line)
 static void declare_label(pa_parse_state_t *ps, const char *name, bool is_public)
 {
     asm_ctx_t *ctx = ps->ctx;
-    if (ctx->label_count >= MAX_LABELS) {
+    if (ctx->label_count >= PIO_ASM_MAX_LABELS) {
         pa_set_error(ctx, "too many labels");
     } else if (strlen(name) >= PIO_ASM_NAME_LEN) {
         pa_set_error(ctx, "label name too long");
@@ -58,7 +58,8 @@ static void declare_label(pa_parse_state_t *ps, const char *name, bool is_public
     } else if (pa_find_define(ctx, name) != NULL) {
         pa_set_error(ctx, "symbol already defined as a define");
     } else {
-        label_t *label = &ctx->labels[ctx->label_count++];
+        pio_source_label_t *label = &ctx->labels[ctx->label_count++];
+        label->line = (uint32_t)ctx->line_no;
         (void)snprintf(label->name, sizeof(label->name), "%s", name);
         label->index = ps->idx;
         label->is_public = is_public;
@@ -96,6 +97,9 @@ line_result_t pa_add_instruction(pa_parse_state_t *ps, uint16_t word)
     }
     if (ps->pass == PA_EMIT) {
         ps->ctx->out->insns[ps->idx] = word;
+        if (ps->ctx->map != NULL) {
+            ps->ctx->map->line[ps->idx] = (uint32_t)ps->ctx->line_no;
+        }
     }
     ps->idx++;
     return LINE_OK;
@@ -177,6 +181,18 @@ static bool run_pass(asm_ctx_t *ctx, const char *src, const char *name, pa_pass_
 
 bool pio_asm_assemble(const char *src, const char *name, pio_program_t *out)
 {
+    return pio_asm_assemble_ex(src, name, out, NULL, NULL);
+}
+
+bool pio_asm_assemble_ex(const char *src, const char *name, pio_program_t *out,
+                         pio_source_map_t *map, pio_asm_constants_t *constants)
+{
+    if (map != NULL) {
+        *map = (pio_source_map_t){0};
+    }
+    if (constants != NULL) {
+        *constants = (pio_asm_constants_t){0};
+    }
     if (out == NULL) {
         return false;
     }
@@ -188,7 +204,7 @@ bool pio_asm_assemble(const char *src, const char *name, pio_program_t *out)
     out->ok = true;
     out->pio_version = -1; /* unset */
 
-    asm_ctx_t ctx = {.out = out};
+    asm_ctx_t ctx = {.out = out, .map = map};
     if (!run_pass(&ctx, src, name, PA_SCAN) || !run_pass(&ctx, src, name, PA_CONFIG) ||
         !run_pass(&ctx, src, name, PA_EMIT)) {
         return false;
@@ -209,5 +225,44 @@ bool pio_asm_assemble(const char *src, const char *name, pio_program_t *out)
         pl->index = ctx.labels[i].index;
         out->public_count++;
     }
-    return out->ok;
+    if (constants != NULL) {
+        uint8_t count = 0;
+        for (uint8_t i = 0; i < ctx.define_count; i++) {
+            define_t *d = &ctx.defines[i];
+            if (!d->is_public) {
+                continue;
+            }
+            if (!pa_resolve_define(&ctx, d)) {
+                return false;
+            }
+            pio_asm_constant_t *entry = &constants->entries[count++];
+            (void)memcpy(entry->name, d->name, sizeof entry->name);
+            entry->value = d->value;
+            entry->line = (uint32_t)d->line;
+            entry->global = d->global;
+        }
+        constants->count = count;
+    }
+    if (map != NULL) {
+        (void)memcpy(map->labels, ctx.labels, sizeof ctx.labels);
+        map->label_count = ctx.label_count;
+        map->count = out->count;
+    }
+    return true;
+}
+
+bool pio_asm_get_constant(const pio_asm_constants_t *constants, const char *name, uint32_t *value)
+{
+    if (constants == NULL || constants->count > PIO_ASM_MAX_DEFINES || name == NULL ||
+        value == NULL) {
+        return false;
+    }
+    for (uint8_t i = 0; i < constants->count; i++) {
+        const pio_asm_constant_t *entry = &constants->entries[i];
+        if (strcmp(name, entry->name) == 0) {
+            *value = entry->value;
+            return true;
+        }
+    }
+    return false;
 }

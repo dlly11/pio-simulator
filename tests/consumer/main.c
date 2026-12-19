@@ -9,11 +9,17 @@ int main(void)
     pio_chip_init(&chip);
     pio_sim_t *pio = pio_chip_pio(&chip, 0);
     pio_program_t program;
-    if (!pio_asm_assemble(".program sample\n.clock_div 2.5\nset x, 5\npush\n", NULL, &program)) {
+    pio_asm_constants_t constants;
+    const char *source = ".program sample\n.clock_div 2.5\n.define *VALUE 5\nset x, VALUE\npush\n";
+    if (!pio_asm_assemble_ex(source, NULL, &program, NULL, &constants)) {
         fprintf(stderr, "Line %d %s\n", program.error_line, program.error);
         return 1;
     }
 
+    uint32_t value;
+    if (!pio_asm_get_constant(&constants, "VALUE", &value) || value != 5) {
+        return 1;
+    }
     int offset = pio_sim_add_program_and_init_sm(pio, 0, &program);
     if (offset != 30) {
         return 1;

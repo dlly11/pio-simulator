@@ -1,35 +1,35 @@
 /* SPDX-License-Identifier: MIT */
-#include "pio_vcd.h"
 #include "pio_clk_internal.h"
+#include "pio_vcd_internal.h"
 
 #include <inttypes.h>
 
 static bool selected(uint64_t mask, uint8_t i) { return (mask & (UINT64_C(1) << i)) != 0U; }
 
-static void write_bits(FILE *stream, uint32_t value, unsigned width)
+static void write_bits(FILE *stream, uint64_t value, unsigned width)
 {
     (void)fputc('b', stream);
     for (unsigned i = width; i != 0U; i--) {
-        (void)fputc((value & (UINT32_C(1) << (i - 1U))) ? '1' : '0', stream);
+        (void)fputc((value & (UINT64_C(1) << (i - 1U))) ? '1' : '0', stream);
     }
 }
 
-static void sm_signals(FILE *stream, uint8_t index, const pio_sm_snapshot_t *value,
+void pio_vcd_field(const pio_vcd_scope_t *scope, const char *name, unsigned width, uint64_t value,
+                   uint64_t previous)
+{
+    if (scope->declare) {
+        (void)fprintf(scope->stream, "$var wire %u %s%s %s $end\n", width, scope->prefix, name,
+                      name);
+    } else if (scope->initial || previous != value) {
+        write_bits(scope->stream, value, width);
+        (void)fprintf(scope->stream, " %s%s\n", scope->prefix, name);
+    }
+}
+
+void pio_vcd_sm_fields(const pio_vcd_scope_t *scope, const pio_sm_snapshot_t *value,
                        const pio_sm_snapshot_t *previous)
 {
-    if (value == NULL) {
-        (void)fprintf(stream, "$scope module sm%u $end\n", index);
-    }
-#define SIGNAL(field, width)                                                                       \
-    do {                                                                                           \
-        if (value == NULL) {                                                                       \
-            (void)fprintf(stream, "$var wire %u s%u" #field " " #field " $end\n",                  \
-                          (unsigned)(width), index);                                               \
-        } else if (previous == NULL || previous->field != value->field) {                          \
-            write_bits(stream, (uint32_t)value->field, width);                                     \
-            (void)fprintf(stream, " s%u" #field "\n", index);                                      \
-        }                                                                                          \
-    } while (0)
+#define SIGNAL(field, width) pio_vcd_field(scope, #field, width, value->field, previous->field)
     SIGNAL(enabled, 1);
     SIGNAL(pc, 5);
     SIGNAL(last_pc, 5);
@@ -47,8 +47,20 @@ static void sm_signals(FILE *stream, uint8_t index, const pio_sm_snapshot_t *val
     SIGNAL(in_count, 6);
     SIGNAL(out_count, 6);
 #undef SIGNAL
-    if (value == NULL) {
-        (void)fputs("$upscope $end\n", stream);
+}
+
+static void sm_signals(pio_vcd_t *writer, uint8_t index, const pio_sm_snapshot_t *sample)
+{
+    pio_vcd_scope_t scope = {
+        .stream = writer->stream, .declare = sample == NULL, .initial = !writer->started};
+    (void)snprintf(scope.prefix, sizeof scope.prefix, "s%u", index);
+    if (sample == NULL) {
+        (void)fprintf(writer->stream, "$scope module sm%u $end\n", index);
+        sample = &writer->previous.sm[index];
+    }
+    pio_vcd_sm_fields(&scope, sample, &writer->previous.sm[index]);
+    if (scope.declare) {
+        (void)fputs("$upscope $end\n", writer->stream);
     }
 }
 
@@ -73,7 +85,7 @@ static bool begin(pio_vcd_t *writer, FILE *stream, pio_clk_ratio_t rate, uint64_
     }
     for (uint8_t sm = 0; sm < PIO_SIM_NUM_SM; sm++) {
         if (selected(sm_mask, sm)) {
-            sm_signals(stream, sm, NULL, NULL);
+            sm_signals(writer, sm, NULL);
         }
     }
     (void)fputs("$upscope $end\n$enddefinitions $end\n", stream);
@@ -130,7 +142,7 @@ bool pio_vcd_write(pio_vcd_t *writer, const pio_sim_snapshot_t *sample)
     }
     for (uint8_t sm = 0; sm < PIO_SIM_NUM_SM; sm++) {
         if (selected(writer->sm_mask, sm)) {
-            sm_signals(stream, sm, &sample->sm[sm], writer->started ? &prev->sm[sm] : NULL);
+            sm_signals(writer, sm, &sample->sm[sm]);
         }
     }
     if (!writer->started) {

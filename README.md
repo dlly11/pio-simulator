@@ -11,7 +11,7 @@ and inspect its waveform. The C11 library and examples need no Pico SDK or board
 Use CMake 3.21 or newer and a C compiler.
 
 ```sh
-cmake -S . -B build -DPIO_SIM_BUILD_EXAMPLES=ON
+cmake -S . -B build -DPIO_SIM_BUILD_EXAMPLES=ON -DPIO_SIM_BUILD_CLI=ON
 cmake --build build
 ./build/examples/01_blink
 ```
@@ -30,7 +30,39 @@ cc -std=c11 -DPIO_SIM_PIO_VERSION=0 -Ilib/include -Ilib/config \
 ./blink
 ```
 
-## Test a program
+## Run a .pio file
+
+Send one byte and check the complete UART frame on GPIO 0 at eight system
+clocks per bit.
+
+```sh
+./build/pio-sim tests/pio/uart_tx.pio --out 0,1 --side 0 --drive 0 \
+  --tx 0x41 --cycles 100 --expect-uart 0,8,0x41 --vcd uart.vcd --profile uart.csv
+```
+
+The transmitter finishes the byte and stalls on the next `pull` at line 8.
+This is a successful run. Choose new output paths on each run. The
+[protocol guide](docs/design/protocols.md) also shows how to check SPI,
+I²C acknowledgements and WS2812 pixels.
+
+## Debug interactively
+
+```sh
+./build/pio-sim tests/pio/uart_tx.pio --out 0,1 --side 0 --drive 0 \
+  --tx 0x41 --cycles 100 --debug
+```
+
+At the `pio>` prompt, enter `break bitloop` and then `continue`. The PC
+reaches the label at clock 9. Enter `step` to execute the first data bit
+at clock 17. Try `regs`, `fifo`, `list` and `disasm`, then `quit`. See
+[interactive debugging](docs/design/debugging.md) for more commands.
+
+The [command guide](docs/design/cli.md) covers assertions, scheduled host
+actions and triggered waveforms. The [debugging and test tools](docs/design.md)
+also support source maps, public constants, protocol decoders, GPIO contention
+reports, whole-chip DMA traces and logic analyser replay.
+
+## Test a program in C
 
 This test sends a word through SM0 and fails if the reply is late or wrong.
 The three instructions each take one clock at the default divider.
@@ -94,7 +126,7 @@ For an installed package, run `cmake --install build --prefix /path/to/prefix`,
 then configure your project with `-DCMAKE_PREFIX_PATH=/path/to/prefix`.
 
 ```cmake
-find_package(pio_sim 0.5 CONFIG REQUIRED)
+find_package(pio_sim 0.6 CONFIG REQUIRED)
 target_link_libraries(my_tests PRIVATE pio_sim::pio_sim)
 ```
 
@@ -105,7 +137,7 @@ default when Unity is present. A vendored build leaves tests off by default.
 
 ```sh
 git submodule update --init third_party/unity
-cmake -S . -B build -DPIO_SIM_BUILD_TESTS=ON -DPIO_SIM_BUILD_EXAMPLES=ON
+cmake -S . -B build -DPIO_SIM_BUILD_TESTS=ON -DPIO_SIM_BUILD_EXAMPLES=ON -DPIO_SIM_BUILD_CLI=ON
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```

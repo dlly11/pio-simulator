@@ -1,5 +1,8 @@
 # Compare GPIO timing with a Pico
 
+For an external logic analyser, see [CSV replay and comparison](../../docs/design/logic.md).
+This guide covers the separate UART format emitted by the reference firmware.
+
 The simulator and reference firmware assemble `wave.pio`. SM0 drives GPIO 2
 and SM1 samples the same pad. In the first three modes the waveform
 repeats every 16 sender cycles. The last two change the pin while the

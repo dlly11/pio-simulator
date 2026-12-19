@@ -84,9 +84,10 @@ on the preceding line. Both raw words and instructions occupy one slot.
 | Configuration | `.side_set`, `.clock_div`, `.fifo`, `.mov_status`, `.in`, `.out` and `.set`. Pin bases come from the host. |
 | PIO v1 | Indexed RX moves, `mov pindirs`, `wait jmppin`, neighbouring IRQs, IRQ status and configurable input width. |
 
-Use `1 ≤ .clock_div < 65536`. The assembler truncates to 1/256 to match
-pioasm. The host helper `sm_config_set_clkdiv` rounds to the nearest 1/256
-by default.
+Like pioasm, the assembler converts `.clock_div` to single precision before
+checking `1 ≤ .clock_div < 65536`. It truncates the result to a multiple of
+1/256 for both new and existing configurations. The host helper
+`sm_config_set_clkdiv` rounds to the nearest 1/256 by default.
 
 Optional commas go between complete operands. For example, use
 `jmp x--, loop`, `jmp pin, loop` or `wait 1 irq next, 3`. In expressions,
@@ -105,6 +106,11 @@ towards zero. Right shifts copy the sign bit. Shift counts must be 0–31.
 Bit reversal applies to the whole expression to its right, so
 `1 + ::1 << 30` evaluates to 3. The assembler checks the syntax of each
 `.define` when declared and looks up referenced symbols on first use.
+
+Pass optional outputs to `pio_asm_assemble_ex` to collect a
+[source map](design/debugging.md) and [public constants](design/constants.md)
+in the same call. Asking for constants evaluates every visible public
+definition. An invalid unused export can therefore fail that call.
 
 The simulator rejects a few inputs that pioasm 2.1.0 accepts. Declare
 `.side_set` before using `side`, even for zero. Use IRQ status only on

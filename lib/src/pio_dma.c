@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "pio_dma_internal.h"
+#include "pio_observe_internal.h"
 
 /* ── Pacing timers ─────────────────────────────────────────────────────────── */
 
@@ -36,25 +37,27 @@ static bool is_timer_request(uint8_t treq)
     return treq >= PIO_DMA_TREQ_TIMER(0) && treq <= PIO_DMA_TREQ_TIMER(PIO_SIM_DMA_NUM_TIMERS - 1U);
 }
 
-/* Only the configured request paces a transfer. A full TX or empty RX
- * accessed without its DREQ sets FDEBUG just like a CPU access. */
-static bool dma_treq_ready(const pio_dma_t *d, const pio_dma_channel_t *chan)
+static bool fifo_request(const pio_dma_t *d, uint8_t treq)
 {
-    uint8_t treq = chan->ctrl.treq_sel;
-    if (treq == PIO_DMA_TREQ_FORCE) {
-        return true;
-    }
-    if (is_timer_request(treq)) {
-        return d->timer[treq - PIO_DMA_TREQ_TIMER(0)].credit;
-    }
     uint8_t pio_index = treq / 8U;
-    if ((pio_index >= d->pio_count) || (d->pio[pio_index] == NULL)) {
-        return false;
-    }
     uint8_t sm = treq % 4U;
     bool is_rx = ((treq % 8U) >= 4U);
     return is_rx ? pio_sim_sm_is_dreq_rx(d->pio[pio_index], sm)
                  : pio_sim_sm_is_dreq_tx(d->pio[pio_index], sm);
+}
+
+void pio_dma_record_requests(const pio_dma_t *d, pio_chip_frame_t *frame)
+{
+    for (uint8_t r = 0; r < PIO_SIM_NUM_PIO * 8U; r++) {
+        if (dma_pio_attached(d, r / 8U) && fifo_request(d, r)) {
+            frame->dreq |= UINT32_C(1) << r;
+        }
+    }
+    for (uint8_t i = 0; i < PIO_SIM_DMA_NUM_TIMERS; i++) {
+        if (d->timer[i].credit) {
+            frame->timer_credit |= UINT32_C(1) << i;
+        }
+    }
 }
 
 /* Model the address register with unsigned arithmetic. A final decrement
@@ -146,14 +149,34 @@ static void dma_complete(pio_dma_t *d, uint8_t c)
     }
 }
 
+static pio_dma_trace_endpoint_t trace_endpoint(const pio_dma_addr_t *addr)
+{
+    if (addr->kind == PIO_DMA_ADDR_MEM) {
+        return (pio_dma_trace_endpoint_t){.kind = PIO_DMA_ADDR_MEM};
+    }
+    return (pio_dma_trace_endpoint_t){addr->kind, addr->pio_index, addr->sm, addr->byte_offset};
+}
+
 /* Move one element on a ready channel. */
-static void dma_transfer_one(pio_dma_t *d, uint8_t c)
+static void dma_transfer_one(pio_dma_t *d, uint8_t c, pio_chip_frame_t *frame)
 {
     pio_dma_channel_t *chan = &d->ch[c];
     uint8_t bytes = elem_bytes(chan->ctrl.data_size);
     uint32_t v = dma_read(d, &chan->read_addr, bytes);
     if (chan->ctrl.bswap) {
         v = dma_bswap(v, bytes);
+    }
+    if (frame != NULL) {
+        frame->decision[c] = PIO_DMA_ISSUED;
+        frame->transfer = (pio_dma_transfer_t){
+            .valid = true,
+            .channel = c,
+            .bytes = bytes,
+            .treq = chan->ctrl.treq_sel,
+            .read = trace_endpoint(&chan->read_addr),
+            .write = trace_endpoint(&chan->write_addr),
+            .value = v & (UINT32_MAX >> (8U * (4U - bytes))),
+        };
     }
     if (d->sniff.en && chan->ctrl.sniff_en && d->sniff.chan == c) {
         pio_dma_sniff(d, d->sniff.bswap ? dma_bswap(v, bytes) : v, bytes);
@@ -179,47 +202,82 @@ static void dma_transfer_one(pio_dma_t *d, uint8_t c)
     }
 }
 
-static bool dma_channel_ready(const pio_dma_t *d, uint8_t c)
+/* Only the selected request paces the transfer. Unpaced FIFO accesses
+ * set FDEBUG just like CPU accesses. */
+static pio_dma_decision_t channel_decision(const pio_dma_t *d, uint8_t c)
 {
     const pio_dma_channel_t *chan = &d->ch[c];
-    return chan->en && chan->busy && dma_treq_ready(d, chan) &&
-           pio_dma_endpoints_valid(d, chan->ctrl.data_size, &chan->read_addr, &chan->write_addr);
+    if (!chan->en) {
+        return PIO_DMA_DISABLED;
+    }
+    if (!chan->busy) {
+        return PIO_DMA_IDLE;
+    }
+    uint8_t treq = chan->ctrl.treq_sel;
+    if (treq != PIO_DMA_TREQ_FORCE && !is_timer_request(treq) && treq >= PIO_SIM_NUM_PIO * 8U) {
+        return PIO_DMA_INVALID;
+    }
+    pio_dma_decision_t status =
+        pio_dma_endpoints_status(d, chan->ctrl.data_size, &chan->read_addr, &chan->write_addr);
+    if (status != PIO_DMA_READY || treq == PIO_DMA_TREQ_FORCE) {
+        return status;
+    }
+    if (is_timer_request(treq)) {
+        return d->timer[treq - PIO_DMA_TREQ_TIMER(0)].credit ? PIO_DMA_READY : PIO_DMA_WAIT_TIMER;
+    }
+    if (!dma_pio_attached(d, treq / 8U)) {
+        return PIO_DMA_DETACHED;
+    }
+    return fifo_request(d, treq) ? PIO_DMA_READY : PIO_DMA_WAIT_DREQ;
+}
+
+static bool dma_channel_ready(const pio_dma_t *d, uint8_t c, const pio_chip_frame_t *frame)
+{
+    return (frame == NULL ? channel_decision(d, c) : frame->decision[c]) == PIO_DMA_READY;
 }
 
 /* HIGH_PRIORITY gives every ready high channel one slot per round, then
  * one slot to the next ready normal channel. Empty slots cost no ticks. */
-static bool issue_high(pio_dma_t *d)
+static bool issue_high(pio_dma_t *d, pio_chip_frame_t *frame)
 {
     while (d->high_next < PIO_SIM_DMA_NUM_CHANNELS) {
         uint8_t c = d->high_next++;
-        if (d->ch[c].ctrl.high_priority && dma_channel_ready(d, c)) {
-            dma_transfer_one(d, c);
+        if (d->ch[c].ctrl.high_priority && dma_channel_ready(d, c, frame)) {
+            dma_transfer_one(d, c, frame);
             return true;
         }
     }
     return false;
 }
 
-bool pio_dma_tick(pio_dma_t *d)
+bool pio_dma_tick_record(pio_dma_t *d, pio_chip_frame_t *frame)
 {
     d->completed = 0;
     dma_timers_tick(d);
+    if (frame != NULL) {
+        pio_dma_record_requests(d, frame);
+        for (uint8_t c = 0; c < PIO_SIM_DMA_NUM_CHANNELS; c++) {
+            frame->decision[c] = channel_decision(d, c);
+        }
+    }
     bool partial_round = d->high_next != 0U;
-    if (issue_high(d)) {
+    if (issue_high(d, frame)) {
         return true;
     }
     d->high_next = 0;
     for (uint8_t i = 0; i < PIO_SIM_DMA_NUM_CHANNELS; i++) {
         uint8_t c = (uint8_t)((d->rr_next + i) % PIO_SIM_DMA_NUM_CHANNELS);
-        if (!d->ch[c].ctrl.high_priority && dma_channel_ready(d, c)) {
+        if (!d->ch[c].ctrl.high_priority && dma_channel_ready(d, c, frame)) {
             d->rr_next = (uint8_t)((c + 1U) % PIO_SIM_DMA_NUM_CHANNELS);
-            dma_transfer_one(d, c);
+            dma_transfer_one(d, c, frame);
             return true;
         }
     }
-    if (partial_round && issue_high(d)) {
+    if (partial_round && issue_high(d, frame)) {
         return true;
     }
     d->high_next = 0;
     return false;
 }
+
+bool pio_dma_tick(pio_dma_t *d) { return pio_dma_tick_record(d, NULL); }

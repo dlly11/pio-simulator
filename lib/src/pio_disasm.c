@@ -166,6 +166,19 @@ bool pio_sim_disassemble(uint16_t word, const pio_sm_config *config, char *text,
     return disassemble(word, config, 0, text, size);
 }
 
+bool pio_sim_sm_disassemble(const pio_sim_t *pio, uint8_t sm, uint16_t word, char *text,
+                            size_t size)
+{
+    if (pio == NULL || sm >= PIO_SIM_NUM_SM) {
+        return false;
+    }
+    uint8_t gpio_base = 0;
+#if PIO_SIM_HAS_GPIO_BASE
+    gpio_base = pio_sim_get_gpio_base(pio);
+#endif
+    return disassemble(word, &pio->sm[sm].config, gpio_base, text, size);
+}
+
 static const char *stall_description(pio_stall_t reason)
 {
     switch (reason) {
@@ -191,12 +204,8 @@ bool pio_sim_describe_stall(const pio_sim_t *pio, uint8_t sm, char *text, size_t
         return false;
     }
     const pio_sm_t *s = &pio->sm[sm];
-    uint8_t gpio_base = 0;
-#if PIO_SIM_HAS_GPIO_BASE
-    gpio_base = pio_sim_get_gpio_base(pio);
-#endif
     char insn[64];
-    if (!s->stalled || !disassemble(s->last_insn, &s->config, gpio_base, insn, sizeof(insn))) {
+    if (!s->stalled || !pio_sim_sm_disassemble(pio, sm, s->last_insn, insn, sizeof(insn))) {
         text[0] = '\0';
         return false;
     }

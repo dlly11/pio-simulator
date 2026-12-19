@@ -72,6 +72,10 @@ static int send_address(uint8_t address, bool expect_ack)
     pio_sim_pad_set_pulls(&pio, SCL, true, false);
     target_t target = {.scl = true, .sda = true};
     pio_sim_set_device(&pio, target_tick, &target);
+    pio_wire_capture_t capture;
+    pio_wire_sample_t samples[40];
+    CHECK(pio_wire_capture_begin(&capture, &pio, samples, 40, (1U << SCL) | (1U << SDA)));
+    pio_sim_set_cycle_trace(&pio, pio_wire_capture_sample, &capture);
     CHECK(pio_sim_sm_put(&pio, 0, (uint32_t)address << 25U));
     pio_sim_sm_set_enabled(&pio, 0, true);
     (void)pio_sim_run_until_rx(&pio, 0, 160);
@@ -80,6 +84,11 @@ static int send_address(uint8_t address, bool expect_ack)
     CHECK(target.started && target.stopped && target.edges == 9);
     CHECK(target.address == ((unsigned)address << 1U));
     CHECK(pio_sim_get_pin(&pio, SDA) && pio_sim_get_pin(&pio, SCL));
+    const pio_i2c_format_t format = {SCL, SDA, 6, 5, 2};
+    pio_i2c_byte_t data;
+    pio_wire_result_t result = pio_i2c_decode(&format, pio_wire_capture_trace(&capture), &data, 1);
+    CHECK(result.status == PIO_WIRE_OK && result.count == 1);
+    CHECK(data.value == target.address && data.ack == expect_ack);
     return 0;
 }
 

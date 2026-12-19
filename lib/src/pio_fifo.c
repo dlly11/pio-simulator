@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include "pio_debug.h"
 #include "pio_sim_internal.h"
 
 static void fifo_clear(pio_fifo_t *f)
@@ -19,12 +20,30 @@ static bool fifo_push(pio_fifo_t *f, uint32_t v)
     return true;
 }
 
-static bool fifo_pop(pio_fifo_t *f, uint32_t *v)
+static bool fifo_peek(const pio_fifo_t *f, uint8_t index, uint32_t *word)
 {
-    if (f->count == 0U) {
+    if (index >= f->count || word == NULL) {
         return false;
     }
-    *v = f->buf[f->tail];
+    *word = f->buf[(f->tail + index) % PIO_SIM_FIFO_MAX];
+    return true;
+}
+
+bool pio_sim_sm_peek_tx(const pio_sim_t *pio, uint8_t sm, uint8_t index, uint32_t *word)
+{
+    return pio != NULL && sm < PIO_SIM_NUM_SM && fifo_peek(&pio->sm[sm].tx, index, word);
+}
+
+bool pio_sim_sm_peek_rx(const pio_sim_t *pio, uint8_t sm, uint8_t index, uint32_t *word)
+{
+    return pio != NULL && sm < PIO_SIM_NUM_SM && fifo_peek(&pio->sm[sm].rx, index, word);
+}
+
+static bool fifo_pop(pio_fifo_t *f, uint32_t *v)
+{
+    if (!fifo_peek(f, 0, v)) {
+        return false;
+    }
     f->tail = (uint8_t)((f->tail + 1U) % PIO_SIM_FIFO_MAX);
     f->count--;
     return true;

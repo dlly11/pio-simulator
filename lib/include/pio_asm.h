@@ -19,6 +19,38 @@ extern "C" {
 #define PIO_ASM_NAME_LEN 32U                 /**< Identifier capacity including NUL. */
 #define PIO_ASM_ERR_LEN 128U                 /**< Diagnostic capacity including NUL. */
 #define PIO_ASM_MAX_PUBLIC 8U                /**< Public labels per program. */
+#define PIO_ASM_MAX_LABELS 32U               /**< All labels in a source map. */
+#define PIO_ASM_MAX_DEFINES 32U              /**< Definitions visible to one program. */
+
+/** A label from the selected program, including private labels. */
+typedef struct {
+    char name[PIO_ASM_NAME_LEN]; /**< Source spelling. */
+    uint32_t line;               /**< One-based declaration line. */
+    uint8_t index;               /**< Relative word index. */
+    bool is_public;              /**< Marked public in the source. */
+} pio_source_label_t;
+
+/** Optional assembly output. No fields borrow storage from the input text. */
+typedef struct {
+    uint32_t line[PIO_ASM_MAX_INSNS];              /**< Source line of each emitted word. */
+    pio_source_label_t labels[PIO_ASM_MAX_LABELS]; /**< Labels in declaration order. */
+    uint8_t count;                                 /**< Number of words. */
+    uint8_t label_count;                           /**< Number of labels. */
+} pio_source_map_t;
+
+/** One exported .define. Label references remain relative to program start. */
+typedef struct {
+    char name[PIO_ASM_NAME_LEN]; /**< Source spelling without program prefix. */
+    uint32_t value;              /**< Evaluated 32-bit pattern. */
+    uint32_t line;               /**< One-based declaration line. */
+    bool global;                 /**< Declared before the first program. */
+} pio_asm_constant_t;
+
+/** Public file and program constants. */
+typedef struct pio_asm_constants {
+    pio_asm_constant_t entries[PIO_ASM_MAX_DEFINES]; /**< Declaration order. */
+    uint8_t count;                                   /**< Number of exported constants. */
+} pio_asm_constants_t;
 
 /** Public label and its offset from the start of the program. */
 typedef struct {
@@ -59,7 +91,7 @@ typedef struct {
     int pio_version;                 /**< .pio_version: 0 or 1; -1 if unset */
     uint8_t used_gpio_ranges;        /**< WAIT GPIO references, one bit per 16 absolute pins. */
     bool has_clock_div;              /**< .clock_div */
-    double clock_div;                /**< .clock_div divisor value. */
+    double clock_div;                /**< .clock_div value at pioasm's single precision. */
     bool has_fifo_join;              /**< .fifo */
     pio_fifo_join_t fifo_join;       /**< .fifo join mode. */
     bool has_mov_status;             /**< .mov_status */
@@ -77,6 +109,15 @@ typedef struct {
 /** Assemble the named program, or the first program when name is NULL.
  * On failure, inspect out->error and out->error_line. */
 bool pio_asm_assemble(const char *src, const char *name, pio_program_t *out);
+
+/** Optionally collect line and label information and resolve all public
+ * definitions. NULL skips the corresponding output. On failure the metadata
+ * counts are zero and out carries the diagnostic. */
+bool pio_asm_assemble_ex(const char *src, const char *name, pio_program_t *out,
+                         pio_source_map_t *map, pio_asm_constants_t *constants);
+
+/** Case-sensitive lookup. Failure leaves value untouched. */
+bool pio_asm_get_constant(const pio_asm_constants_t *constants, const char *name, uint32_t *value);
 
 /** Check space, GPIO window, target version and origin without writing memory. */
 bool pio_sim_can_add_program(const pio_sim_t *pio, const pio_program_t *prog);

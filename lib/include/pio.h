@@ -16,6 +16,12 @@
 #include "pio_dma.h"
 #include "pio_encode.h"
 #include "pio_gpio.h"
+#include "pio_host.h"
+#include "pio_logic.h"
+#include "pio_observe.h"
+#include "pio_profile.h"
+#include "pio_protocol.h"
+#include "pio_source.h"
 #include "pio_vcd.h"
 
 #endif /* PIO_H */

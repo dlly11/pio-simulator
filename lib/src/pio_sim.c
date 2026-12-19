@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include "pio_observe_internal.h"
 #include "pio_sim_internal.h"
 
 #include <string.h>
@@ -43,7 +44,7 @@ void pio_sim_set_trace(pio_sim_t *pio, pio_sim_trace_fn fn, void *ctx)
     pio->trace_ctx = ctx;
 }
 
-static void step_block(pio_sim_t *pio)
+static void step_block(pio_sim_t *pio, pio_block_tick_t *record)
 {
     for (uint8_t i = 0; i < PIO_SIM_NUM_SM; i++) {
         pio_sm_t *sm = &pio->sm[i];
@@ -57,8 +58,20 @@ static void step_block(pio_sim_t *pio)
         if (due) {
             sm->clk_accum -= div;
         }
-        if (sm->forced || (sm->enabled && due)) {
-            pio_sm_cycle(pio, i);
+        bool enabled = sm->enabled;
+        pio_origin_t origin = PIO_ORIGIN_NONE;
+        if (sm->forced || (enabled && due)) {
+            origin = pio_sm_cycle(pio, i);
+        }
+        if (record != NULL) {
+            record->action[i] = (pio_sm_action_t){
+                .enabled = enabled,
+                .step = sm->step,
+                .stall = sm->stall_reason,
+                .origin = origin,
+                .pc = origin == PIO_ORIGIN_NONE ? 0 : sm->last_pc,
+                .word = origin == PIO_ORIGIN_NONE ? 0 : sm->last_insn,
+            };
         }
     }
 }
@@ -96,7 +109,8 @@ static void dispatch_hooks(pio_sim_t *const *blocks, uint8_t count)
 
 /* All blocks read the previous clock's state. No SM can see another SM's
  * writes until the entire group has executed. */
-static void tick_blocks(pio_sim_t *const *blocks, uint8_t count, bool shared)
+void pio_tick_blocks(pio_sim_t *const *blocks, uint8_t count, bool shared,
+                     pio_block_tick_t *const *records)
 {
     for (uint8_t i = 0; i < count; i++) {
         if (blocks[i]->event_count != 0U) {
@@ -106,7 +120,7 @@ static void tick_blocks(pio_sim_t *const *blocks, uint8_t count, bool shared)
         blocks[i]->ticking = true;
     }
     for (uint8_t i = 0; i < count; i++) {
-        step_block(blocks[i]);
+        step_block(blocks[i], records == NULL ? NULL : records[i]);
         pio_pads_sample(blocks[i]);
     }
     bool have_hooks = false;
@@ -121,6 +135,9 @@ static void tick_blocks(pio_sim_t *const *blocks, uint8_t count, bool shared)
         if (!shared || i + 1U == count) {
             pio_pads_resolve(pio->pads);
         }
+    }
+    if (records != NULL) {
+        pio_capture_conflicts(blocks, count, records);
     }
     if (have_hooks) {
         dispatch_hooks(blocks, count);
@@ -140,7 +157,7 @@ static void tick_blocks(pio_sim_t *const *blocks, uint8_t count, bool shared)
     }
 }
 
-void pio_sim_tick(pio_sim_t *pio) { tick_blocks(&pio, 1, false); }
+void pio_sim_tick(pio_sim_t *pio) { pio_tick_blocks(&pio, 1, false, NULL); }
 
 uint64_t pio_sim_get_cycle(const pio_sim_t *pio) { return pio->cycle; }
 
@@ -295,7 +312,7 @@ void pio_sim_group_init_shared(pio_sim_group_t *g, pio_sim_t *const *blocks, uin
     init_group(g, blocks, count, true);
 }
 
-void pio_sim_group_tick(pio_sim_group_t *g) { tick_blocks(g->blk, g->count, g->shared); }
+void pio_sim_group_tick(pio_sim_group_t *g) { pio_tick_blocks(g->blk, g->count, g->shared, NULL); }
 
 void pio_sim_group_run(pio_sim_group_t *g, uint64_t n)
 {

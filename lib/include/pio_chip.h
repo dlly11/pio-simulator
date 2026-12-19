@@ -26,7 +26,11 @@ typedef struct {
 
 /** Initialise every block, share one pad set across them (owner slot n =
  * FUNC_PIOn), attach the DMA controller to all blocks, and load the default
- * clock tree (125/150 MHz). */
+ * clock tree (125/150 MHz).
+ *
+ * DMA slot n always refers to blocks[n]. Moving a block out of the chip's
+ * group pauses channels using its FIFOs or DREQs until the block rejoins
+ * or the channels are aborted. Other channels continue normally. */
 void pio_chip_init(pio_chip_t *c);
 
 /** One clk_sys cycle for the whole chip: PIO group tick, then one DMA bus

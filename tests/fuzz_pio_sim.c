@@ -2,6 +2,7 @@
 /* Run raw instructions and host actions on two machines sharing a block. */
 #include "fuzz_input.h"
 #include "pio_gpio.h"
+#include "pio_profile.h"
 #include "pio_sim.h"
 
 #include <stdlib.h>
@@ -81,7 +82,17 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         uint8_t line = (uint8_t)((ab >> 7U) & 1U);
         bool flag = (ab & 0x40U) != 0U;
         switch (ab & 0x0FU) {
-        case 0:
+        case 0: {
+            pio_profile_t profile;
+            (void)pio_profile_init(&profile, sm);
+            for (unsigned i = 0; i < 1U + ((ab >> 5U) & 7U); i++) {
+                pio_block_tick_t tick;
+                if (!pio_sim_tick_capture(&pio, &tick) || !pio_profile_add(&profile, &tick)) {
+                    abort();
+                }
+            }
+            break;
+        }
         case 1:
         case 2:
             pio_sim_run(&pio, 1U + ((ab >> 5U) & 7U));

@@ -29,6 +29,10 @@ int main(void)
     channel_config_set_transfer_data_size(&dma, DMA_SIZE_8);
     CHECK(pio_dma_channel_try_configure(&chip.dma, 0, &dma, pio_dma_addr_txf(0, 0),
                                         pio_dma_addr_mem(message), sizeof(message), true));
+    pio_wire_capture_t capture;
+    pio_wire_sample_t samples[150];
+    CHECK(pio_wire_capture_begin(&capture, pio, samples, 150, (1U << MOSI) | (1U << SCK)));
+    pio_sim_set_cycle_trace(pio, pio_wire_capture_sample, &capture);
     pio_sim_sm_set_enabled(pio, 0, true);
 
     /* SPI mode 0 samples MOSI on rising edges. Each half-period is two ticks. */
@@ -49,6 +53,11 @@ int main(void)
     CHECK(pio_dma_channel_get_trans_count(&chip.dma, 0) == 0);
     CHECK(memcmp(message, received, sizeof(message)) == 0);
     CHECK(pio_chip_run_until(&chip, 0, &edge, 1, 8).status == PIO_RUN_LIMIT);
+    const pio_spi_format_t format = {SCK, MOSI, UINT8_MAX, 0, false, 2, 0};
+    pio_wire_result_t result =
+        pio_spi_decode(&format, pio_wire_capture_trace(&capture), received, sizeof received);
+    CHECK(result.status == PIO_WIRE_OK && result.count == sizeof message);
+    CHECK(memcmp(message, received, sizeof message) == 0);
     printf("SPI mode 0 transferred %zu bytes using byte-wide DMA.\n", sizeof(message));
     return 0;
 }

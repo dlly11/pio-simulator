@@ -23,17 +23,15 @@ static int receive(uint8_t byte, bool valid_stop)
     pio_sim_set_pin(&pio, RX, true);
     pio_sim_sync_settle(&pio);
 
-    pio_stimulus_t frame[11];
-    frame[0] = (pio_stimulus_t){4, RX, PIO_DRIVE_LOW};
-    for (unsigned bit = 0; bit < 8; bit++) {
-        bool high = (byte & (1U << bit)) != 0U;
-        frame[bit + 1] = (pio_stimulus_t){4 + ((bit + 1) * BIT_TICKS), RX,
-                                          high ? PIO_DRIVE_HIGH : PIO_DRIVE_LOW};
+    const pio_uart_format_t format = {RX, BIT_TICKS, 0};
+    pio_stimulus_t frame[12];
+    pio_wire_result_t result =
+        pio_uart_encode(&format, &byte, 1, (pio_wire_buffer_t){frame, 12, 0});
+    CHECK(result.status == PIO_WIRE_OK && result.count == 12 && result.tick == 88);
+    if (!valid_stop) {
+        frame[10].drive = PIO_DRIVE_LOW;
     }
-    frame[9] =
-        (pio_stimulus_t){4 + (9 * BIT_TICKS), RX, valid_stop ? PIO_DRIVE_HIGH : PIO_DRIVE_LOW};
-    frame[10] = (pio_stimulus_t){4 + (10 * BIT_TICKS), RX, PIO_DRIVE_HIGH};
-    CHECK(pio_sim_set_stimulus(&pio, frame, 11));
+    CHECK(pio_sim_set_stimulus(&pio, frame, result.count));
     pio_sim_sm_set_enabled(&pio, 0, true);
 
     const pio_breakpoint_t stop[] = {{PIO_BREAK_RX_READY, 0, 0}, {PIO_BREAK_IRQ, 0, 1}};

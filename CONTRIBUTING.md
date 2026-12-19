@@ -9,7 +9,7 @@ Ninja, LLVM coverage tools, cppcheck and Doxygen. The tests use Unity.
 git submodule update --init third_party/unity
 for chip in RP2040 RP2350; do
   cmake -S . -B "build-$chip" -G Ninja -DPIO_SIM_PLATFORM="$chip" \
-    -DPIO_SIM_BUILD_TESTS=ON -DPIO_SIM_BUILD_EXAMPLES=ON \
+    -DPIO_SIM_BUILD_TESTS=ON -DPIO_SIM_BUILD_EXAMPLES=ON -DPIO_SIM_BUILD_CLI=ON \
     -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
   cmake --build "build-$chip"
   ctest --test-dir "build-$chip" --output-on-failure
@@ -104,7 +104,7 @@ done
 - Record user-visible changes in the [changelog](CHANGELOG.md).
 
 ```sh
-find lib tests examples -type f \( -name '*.c' -o -name '*.cpp' -o -name '*.h' \) \
+find lib tests examples tools -type f \( -name '*.c' -o -name '*.cpp' -o -name '*.h' \) \
   -print0 | xargs -0 clang-format --dry-run --Werror
 for chip in RP2040 RP2350; do
   jq -r '.[].file' "build-$chip/compile_commands.json" | sort -u \
@@ -117,7 +117,7 @@ The [CI workflow](https://github.com/dlly11/pio-simulator/blob/main/.github/work
 also runs cppcheck and checks the installed CMake package. It collects Clang
 coverage (`-DPIO_SIM_COVERAGE=ON`) separately for each chip because their
 feature gates change the compiled code. The combined count of covered
-library lines must reach 80% of all instrumented lines across the two builds.
+library and CLI lines must reach 80% of all instrumented lines across the two builds.
 
 ## Fuzz locally
 
@@ -129,5 +129,7 @@ mkdir -p build-fuzz/finds
 ./build-fuzz/tests/fuzz_pio_asm -max_total_time=60 build-fuzz/finds tests/fuzz_corpus
 ```
 
-Use separate scratch directories for `fuzz_pio_sim` with `tests/fuzz_corpus_sim`
-and `fuzz_pio_dma` with `tests/fuzz_corpus_dma`. Keep the seed corpora read-only.
+Use separate scratch directories for `fuzz_pio_sim` with `tests/fuzz_corpus_sim`,
+`fuzz_pio_dma` with `tests/fuzz_corpus_dma` and `fuzz_pio_wire` with
+`tests/fuzz_corpus_wire`. The last harness checks protocol round trips,
+malformed traces and CSV replay. Keep the seed corpora read-only.

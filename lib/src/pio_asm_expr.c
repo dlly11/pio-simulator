@@ -80,7 +80,7 @@ define_t *pa_find_define(asm_ctx_t *ctx, const char *name)
 }
 
 /* Resolve only referenced definitions. The active chain detects cycles. */
-static bool resolve_define(asm_ctx_t *ctx, define_t *d)
+bool pa_resolve_define(asm_ctx_t *ctx, define_t *d)
 {
     if (d->resolved) {
         return true;
@@ -165,7 +165,7 @@ static uint32_t expr_symbol(expr_t *e, const char *start, size_t length)
     }
     define_t *d = pa_find_define(e->ctx, name);
     if (d != NULL) {
-        if (!resolve_define(e->ctx, d)) {
+        if (!pa_resolve_define(e->ctx, d)) {
             e->ok = false;
             return 0;
         }

@@ -10,6 +10,48 @@ static pio_sim_t pio;
 void setUp(void) { pio_sim_init(&pio); }
 void tearDown(void) {}
 
+static void test_inspect_words_and_wrapped_fifos(void)
+{
+    pio_program_t program;
+    TEST_ASSERT_TRUE(pio_asm_assemble(".program echo\npull\nmov isr, osr\npush\n", NULL, &program));
+    TEST_ASSERT_EQUAL_INT(29, pio_sim_add_program_and_init_sm(&pio, 2, &program));
+    char text[64];
+    uint16_t first = pio_sim_sm_get_instruction(&pio, 2);
+    TEST_ASSERT_TRUE(pio_sim_sm_disassemble(&pio, 2, first, text, sizeof text));
+    TEST_ASSERT_EQUAL_STRING("pull block", text);
+    TEST_ASSERT_FALSE(pio_sim_sm_disassemble(NULL, 2, first, text, sizeof text));
+    TEST_ASSERT_FALSE(pio_sim_sm_disassemble(&pio, 4, first, text, sizeof text));
+    pio_sim_sm_set_enabled(&pio, 2, true);
+    uint32_t word = 0;
+    for (uint32_t i = 0; i < 7; i++) {
+        TEST_ASSERT_TRUE(pio_sim_sm_put(&pio, 2, i));
+        pio_sim_run(&pio, 3);
+        TEST_ASSERT_TRUE(pio_sim_sm_get(&pio, 2, &word));
+    }
+    for (uint32_t i = 7; i < 11; i++) {
+        TEST_ASSERT_TRUE(pio_sim_sm_put(&pio, 2, i));
+    }
+    for (uint8_t i = 0; i < 4; i++) {
+        TEST_ASSERT_TRUE(pio_sim_sm_peek_tx(&pio, 2, i, &word));
+        TEST_ASSERT_EQUAL_UINT32(7U + i, word);
+    }
+    pio_sim_run(&pio, 12);
+    for (uint8_t i = 0; i < 4; i++) {
+        TEST_ASSERT_TRUE(pio_sim_sm_peek_rx(&pio, 2, i, &word));
+        TEST_ASSERT_EQUAL_UINT32(7U + i, word);
+    }
+    TEST_ASSERT_FALSE(pio_sim_sm_peek_rx(&pio, 2, 4, &word));
+    TEST_ASSERT_FALSE(pio_sim_sm_peek_tx(&pio, 2, 0, &word));
+    TEST_ASSERT_FALSE(pio_sim_sm_peek_rx(&pio, 2, 0, NULL));
+    TEST_ASSERT_FALSE(pio_sim_sm_peek_rx(NULL, 2, 0, &word));
+    TEST_ASSERT_FALSE(pio_sim_sm_peek_tx(&pio, 4, 0, &word));
+    TEST_ASSERT_EQUAL_UINT32(10, word);
+    TEST_ASSERT_EQUAL_UINT8(0, pio_sim_sm_get_fdebug(&pio, 2));
+    TEST_ASSERT_EQUAL_UINT8(4, pio_sim_sm_get_rx_fifo_level(&pio, 2));
+    TEST_ASSERT_TRUE(pio_sim_sm_get(&pio, 2, &word));
+    TEST_ASSERT_EQUAL_UINT32(7, word);
+}
+
 typedef struct {
     pio_sim_snapshot_t samples[8];
     size_t n;
@@ -245,6 +287,9 @@ static void test_stall_description_uses_absolute_gpio(void)
     char text[128];
     TEST_ASSERT_TRUE(pio_sim_describe_stall(&pio, 0, text, sizeof(text)));
     TEST_ASSERT_EQUAL_STRING("SM0 PC 7 (wait 1 gpio 40 [2]) waiting for pin level", text);
+    TEST_ASSERT_TRUE(
+        pio_sim_sm_disassemble(&pio, 0, pio_sim_sm_get_instruction(&pio, 0), text, sizeof text));
+    TEST_ASSERT_EQUAL_STRING("wait 1 gpio 40 [2]", text);
     /* A raw word only carries the position within the block's window. */
     TEST_ASSERT_TRUE(
         pio_sim_disassemble(pio_sim_sm_get_instruction(&pio, 0), NULL, text, sizeof(text)));
@@ -313,6 +358,36 @@ static void test_chip_run_steps_dma_and_shared_inputs(void)
     TEST_ASSERT_EQUAL_UINT64(7, second->cycle);
     pio_sim_sm_exec(first, 0, pio_sim_encode_push(false, true));
     TEST_ASSERT_EQUAL_INT(PIO_RUN_HIT, pio_chip_run_until(&chip, 0, fifo, 2, 0).status);
+}
+
+static void test_pin_change_tracks_each_blocks_own_pads(void)
+{
+    pio_chip_t chip;
+    pio_chip_init(&chip);
+    pio_sim_group_init(&chip.grp, chip.grp.blk, chip.grp.count);
+    const uint8_t last = PIO_SIM_NUM_PIO - 1U;
+    pio_sim_t *watched = pio_chip_pio(&chip, last);
+    pio_sim_set_pin(watched, 4, true);
+    TEST_ASSERT_FALSE(pio_sim_get_pin(pio_chip_pio(&chip, 0), 4));
+
+    const pio_breakpoint_t change = {PIO_BREAK_PIN_CHANGE, 4, 0};
+    const pio_chip_breakpoint_t points[] = {
+        {0, change}, {last, {PIO_BREAK_PIN_CHANGE, 3, 0}}, {last, change}};
+    pio_run_result_t hit = pio_chip_run_until(&chip, last, &change, 1, 0);
+    TEST_ASSERT_EQUAL_INT(PIO_RUN_LIMIT, hit.status);
+    const pio_stimulus_t event = {2, 4, PIO_DRIVE_LOW};
+    TEST_ASSERT_TRUE(pio_sim_set_stimulus(watched, &event, 1));
+    hit = pio_chip_run_until_any(&chip, points, 3, 6);
+    TEST_ASSERT_EQUAL_INT(PIO_RUN_HIT, hit.status);
+    TEST_ASSERT_EQUAL_UINT(2, hit.breakpoint);
+    TEST_ASSERT_EQUAL_UINT64(3, hit.ticks);
+    TEST_ASSERT_FALSE(pio_sim_get_pin(watched, 4));
+
+    const pio_stimulus_t rise = {3, 4, PIO_DRIVE_HIGH};
+    TEST_ASSERT_TRUE(pio_sim_set_stimulus(watched, &rise, 1));
+    hit = pio_chip_run_until(&chip, last, &change, 1, 1);
+    TEST_ASSERT_EQUAL_INT(PIO_RUN_HIT, hit.status);
+    TEST_ASSERT_EQUAL_UINT64(1, hit.ticks);
 }
 
 static void test_chip_breakpoints_check_all_blocks_in_array_order(void)
@@ -565,6 +640,7 @@ static void test_vcd_errors(void)
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_inspect_words_and_wrapped_fifos);
     RUN_TEST(test_trace_can_detach_during_simultaneous_commits);
     RUN_TEST(test_device_exec_does_not_duplicate_or_replace_a_commit);
     RUN_TEST(test_replacement_trace_receives_original_sibling_commit);
@@ -577,6 +653,7 @@ int main(void)
 #endif
     RUN_TEST(test_stall_and_breakpoint_order);
     RUN_TEST(test_chip_run_steps_dma_and_shared_inputs);
+    RUN_TEST(test_pin_change_tracks_each_blocks_own_pads);
     RUN_TEST(test_chip_breakpoints_check_all_blocks_in_array_order);
     RUN_TEST(test_single_block_and_chip_breakpoints_agree_on_last_block);
     RUN_TEST(test_invalid_breakpoints_take_precedence_over_initial_hits);

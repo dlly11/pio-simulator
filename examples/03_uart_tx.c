@@ -34,6 +34,10 @@ int main(void)
     CHECK(pio_sim_get_pin(&pio, TX));
     unsigned commits = 0;
     pio_sim_set_trace(&pio, count_commits, &commits);
+    pio_wire_capture_t capture;
+    pio_wire_sample_t samples[16];
+    CHECK(pio_wire_capture_begin(&capture, &pio, samples, 16, 1U << TX));
+    pio_sim_set_cycle_trace(&pio, pio_wire_capture_sample, &capture);
     const uint8_t byte = 0x4B;
     CHECK(pio_sim_sm_put(&pio, 0, byte));
     pio_sim_sm_set_enabled(&pio, 0, true);
@@ -53,6 +57,11 @@ int main(void)
         }
     }
     CHECK(received == byte && commits == 18);
+    const pio_uart_format_t uart = {TX, BIT_TICKS, 0};
+    uint8_t decoded;
+    pio_wire_result_t result =
+        pio_uart_decode(&uart, pio_wire_capture_trace(&capture), &decoded, 1);
+    CHECK(result.status == PIO_WIRE_OK && result.count == 1 && decoded == byte);
     CHECK(pio_sim_sm_get_stall_reason(&pio, 0) == PIO_STALL_TX);
     printf("UART 8N1 sent '%c' in %u instructions, %d clocks per bit.\n", received, commits,
            BIT_TICKS);

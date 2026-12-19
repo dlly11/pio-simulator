@@ -14,7 +14,7 @@ function(pio_unit_test name)
     add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
-foreach(t debug disasm resources gpio clk programs)
+foreach(t debug observe logic protocol host chip_trace disasm resources gpio clk programs)
     pio_unit_test(test_pio_${t} test_pio_${t}.c)
 endforeach()
 
@@ -29,7 +29,7 @@ pio_suite(sim instructions fifo groups irq pins timing)
 if(PIO_SIM_PIO_VERSION GREATER 0)
     pio_unit_test(test_pio_sim_v1 sim/v1.c sim/fixture.c)
 endif()
-pio_suite(asm encoding directives errors expressions)
+pio_suite(asm encoding directives errors expressions metadata)
 pio_suite(dma transfers control invariants sniffer)
 pio_unit_test(test_pio_conformance conformance/test_pio_conformance.c)
 
@@ -51,7 +51,7 @@ if(PIO_SIM_BUILD_FUZZERS)
     target_compile_definitions(pio_fuzz_lib PUBLIC PIO_SIM_PIO_VERSION=${PIO_SIM_PIO_VERSION})
     target_compile_options(pio_fuzz_lib PUBLIC
         -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=all -g -O1)
-    foreach(fuzz fuzz_pio_asm fuzz_pio_sim fuzz_pio_dma)
+    foreach(fuzz fuzz_pio_asm fuzz_pio_sim fuzz_pio_dma fuzz_pio_wire)
         add_executable(${fuzz} ${fuzz}.c)
         target_link_libraries(${fuzz} PRIVATE pio_fuzz_lib)
         pio_sim_warnings(${fuzz})
@@ -61,6 +61,18 @@ endif()
 
 find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
 include(cmake/Pioasm.cmake)
+
+if(PIO_SIM_BUILD_CLI AND Python3_Interpreter_FOUND)
+    add_executable(pio_cli_reference cli_reference.c)
+    target_link_libraries(pio_cli_reference PRIVATE pio_sim)
+    pio_sim_warnings(pio_cli_reference)
+    foreach(suite cli cli_protocol cli_debug)
+        add_test(NAME test_pio_${suite} COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/test_${suite}.py" "$<TARGET_FILE:pio-sim>"
+            "${PIO_SIM_PLATFORM}" "${PROJECT_VERSION}" "$<TARGET_FILE:pio_cli_reference>")
+        set_tests_properties(test_pio_${suite} PROPERTIES TIMEOUT 60)
+    endforeach()
+endif()
 
 if(PIO_SIM_STRICT)
     add_executable(test_pio_strict test_pio_strict.c)

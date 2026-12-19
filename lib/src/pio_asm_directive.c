@@ -3,6 +3,7 @@
 #include "pio_sim_internal.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static bool parse_side_set(pa_parse_state_t *ps, char *tok[], uint8_t nt)
@@ -41,28 +42,26 @@ static bool parse_side_set(pa_parse_state_t *ps, char *tok[], uint8_t nt)
 static bool parse_clock_div(const char *s, double *out)
 {
     uint32_t integer;
-    double value = 0;
+    double value;
     if (pa_uint_literal(s, &integer)) {
         value = integer;
     } else {
-        while (*s >= '0' && *s <= '9') {
-            value = (value * 10.0) + (*s - '0');
-            s++;
-        }
-        if (*s != '.' || s[1] == '\0') {
+        size_t whole = strspn(s, "0123456789");
+        if (s[whole] != '.') {
             return false;
         }
-        double scale = 0.1;
-        for (s++; *s != '\0'; s++) {
-            if (*s < '0' || *s > '9') {
-                return false;
-            }
-            value += scale * (*s - '0');
-            scale *= 0.1;
+        const char *fraction = s + whole + 1;
+        size_t places = strspn(fraction, "0123456789");
+        if (places == 0U || fraction[places] != '\0') {
+            return false;
         }
+        /* Round directly to float like pioasm. Writing 2.502 as 2502e-3
+         * avoids the host's decimal separator without changing its locale. */
+        char literal[MAX_LINE + sizeof("e-255")];
+        (void)snprintf(literal, sizeof literal, "%.*s%se-%zu", (int)whole, s, fraction, places);
+        value = (double)strtof(literal, NULL);
     }
-    /* pioasm converts to a single-precision float before checking the range. */
-    if (value > 65536.0 || (float)value < 1.0F || (float)value >= 65536.0F) {
+    if (pa_clock_div_fixed(value) == 0U) {
         return false;
     }
     *out = value;
@@ -174,12 +173,16 @@ static bool parse_mov_status(pa_parse_state_t *ps, char *tok[], uint8_t nt)
     return true;
 }
 
-static line_result_t declare_define(asm_ctx_t *ctx, char *tok[], uint8_t nt)
+static line_result_t declare_define(pa_parse_state_t *ps, char *tok[], uint8_t nt)
 {
+    asm_ctx_t *ctx = ps->ctx;
     uint8_t i = 1;
+    bool is_public = false;
     if (nt > 1U && (pa_ieq(tok[1], "public") || pa_ieq(tok[1], "*"))) {
+        is_public = true;
         i++;
     } else if (nt > 1U && tok[1][0] == '*') {
+        is_public = true;
         tok[1]++;
     }
     if (nt < i + 2U) {
@@ -203,7 +206,7 @@ static line_result_t declare_define(asm_ctx_t *ctx, char *tok[], uint8_t nt)
         pa_set_error(ctx, "symbol already defined as a label");
         return LINE_ERROR;
     }
-    if (ctx->define_count >= MAX_DEFINES) {
+    if (ctx->define_count >= PIO_ASM_MAX_DEFINES) {
         pa_set_error(ctx, "too many .define symbols");
         return LINE_ERROR;
     }
@@ -215,6 +218,8 @@ static line_result_t declare_define(asm_ctx_t *ctx, char *tok[], uint8_t nt)
     }
     (void)snprintf(d->name, sizeof(d->name), "%s", name);
     d->line = ctx->line_no;
+    d->is_public = is_public;
+    d->global = !ps->seen_any_program;
     ctx->define_count++;
     return LINE_OK;
 }
@@ -423,7 +428,7 @@ line_result_t pa_handle_directive(pa_parse_state_t *ps, const char *line)
         return LINE_OK;
     }
     if (pa_ieq(tok[0], ".define")) {
-        return ps->pass == PA_SCAN ? declare_define(ps->ctx, tok, nt) : LINE_OK;
+        return ps->pass == PA_SCAN ? declare_define(ps, tok, nt) : LINE_OK;
     }
     if (!ps->in_program) {
         pa_set_error(ps->ctx, "directive outside a program");

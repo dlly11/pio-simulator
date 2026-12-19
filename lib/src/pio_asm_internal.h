@@ -5,33 +5,28 @@
 #include "pio_asm.h"
 #include <stddef.h>
 
-#define MAX_LABELS 32U
-#define MAX_DEFINES 32U
 #define MAX_LINE 256U
 #define MAX_TOKENS 32U
 #define PA_SYMBOL_CHARS "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
 
 typedef struct {
     char name[PIO_ASM_NAME_LEN];
-    uint8_t index;
-    bool is_public;
-} label_t;
-
-typedef struct {
-    char name[PIO_ASM_NAME_LEN];
     char expr[MAX_LINE]; /* raw value expression (joined tokens); evaluated lazily
                           * on first use, so forward symbol references resolve */
     uint32_t value;
-    int line;      /* source line of the declaration (for a resolve error) */
+    int line; /* source line of the declaration (for a resolve error) */
+    bool is_public;
+    bool global;
     bool resolved; /* value memoised (evaluated on first reference) */
     bool visiting; /* on the current resolution stack; detects a cyclic define */
 } define_t;
 
 typedef struct {
     pio_program_t *out;
-    label_t labels[MAX_LABELS];
+    pio_source_map_t *map;
+    pio_source_label_t labels[PIO_ASM_MAX_LABELS];
     uint8_t label_count;
-    define_t defines[MAX_DEFINES];
+    define_t defines[PIO_ASM_MAX_DEFINES];
     uint8_t define_count;
     int line_no;
     bool has_side_set;
@@ -89,6 +84,8 @@ bool pa_resolve_uint_join(asm_ctx_t *ctx, char *const tok[], uint8_t from, uint8
                           uint32_t *out);
 int pa_find_label(const asm_ctx_t *ctx, const char *name);
 define_t *pa_find_define(asm_ctx_t *ctx, const char *name);
+bool pa_resolve_define(asm_ctx_t *ctx, define_t *d);
+bool pa_program_loaded(const pio_sim_t *pio, const pio_program_t *prog, uint8_t offset);
 
 /* Assembly passes */
 void pa_set_error(asm_ctx_t *ctx, const char *msg);
@@ -96,6 +93,17 @@ line_result_t pa_add_instruction(pa_parse_state_t *ps, uint16_t word);
 bool pa_assemble_insn(asm_ctx_t *ctx, pa_tokens_t *tokens, uint16_t *out);
 line_result_t pa_handle_directive(pa_parse_state_t *ps, const char *line);
 bool pa_finish_config(const pa_parse_state_t *ps);
+
+/* pioasm validates the single-precision value, then truncates to 16.8.
+ * Zero means invalid. The initial bounds keep the float conversion in range. */
+static inline uint32_t pa_clock_div_fixed(double value)
+{
+    if (!(value > 0.0 && value < 65536.0)) {
+        return 0;
+    }
+    float div = (float)value;
+    return div >= 1.0F && div < 65536.0F ? (uint32_t)(div * 256.0F) : 0U;
+}
 
 static inline int pa_version(const asm_ctx_t *ctx)
 {

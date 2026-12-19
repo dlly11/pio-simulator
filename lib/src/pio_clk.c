@@ -151,6 +151,11 @@ static uint64_t scale_time(uint64_t value, uint64_t mul, uint64_t div, bool roun
     return increment && whole < UINT64_MAX ? whole + 1U : whole;
 }
 
+uint64_t pio_clk_ps_to_ticks(uint64_t ps, uint32_t hz)
+{
+    return scale_time(ps, hz, UINT64_C(1000000000000), false);
+}
+
 static uint64_t gcd(uint64_t a, uint64_t b)
 {
     while (b != 0U) {

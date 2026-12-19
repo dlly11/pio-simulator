@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include "pio_observe_internal.h"
 #include "pio_sim_internal.h"
 
 static uint32_t mask_n(uint8_t n) { return (n >= 32U) ? 0xFFFFFFFFU : (((uint32_t)1U << n) - 1U); }
@@ -540,13 +541,7 @@ static exec_result_t exec_one(pio_sim_t *pio, uint8_t sm_idx, uint16_t insn)
     return result;
 }
 
-typedef enum {
-    EXEC_FETCHED,  /* Instruction memory. Advances the PC on commit. */
-    EXEC_INJECTED, /* MOV/OUT EXEC. Keeps the PC parked. */
-    EXEC_FORCED,   /* Host write. Also bypasses the divider and delay. */
-} exec_source_t;
-
-static void execute(pio_sim_t *pio, uint8_t idx, uint16_t word, exec_source_t source)
+static void execute(pio_sim_t *pio, uint8_t idx, uint16_t word, pio_origin_t source)
 {
     pio_sm_t *sm = &pio->sm[idx];
     exec_result_t result = exec_one(pio, idx, word);
@@ -554,10 +549,10 @@ static void execute(pio_sim_t *pio, uint8_t idx, uint16_t word, exec_source_t so
     sm->last_insn = word;
     sm->stall_reason = result.stall;
     sm->stalled = result.stall != PIO_STALL_NONE;
-    sm->forced = sm->stalled && source == EXEC_FORCED;
+    sm->forced = sm->stalled && source == PIO_ORIGIN_HOST;
     sm->step = sm->stalled ? PIO_STEP_STALL : PIO_STEP_COMMIT;
     if (sm->stalled) {
-        if (source != EXEC_FETCHED) {
+        if (source != PIO_ORIGIN_FETCH) {
             queue_exec(sm, word);
         }
         return;
@@ -566,39 +561,41 @@ static void execute(pio_sim_t *pio, uint8_t idx, uint16_t word, exec_source_t so
     /* Explicit PC writes take precedence over wrapping for every source. */
     if (result.writes_pc) {
         sm->pc = result.pc;
-    } else if (source == EXEC_FETCHED) {
+    } else if (source == PIO_ORIGIN_FETCH) {
         sm->pc =
             sm->pc == sm->config.wrap_top ? sm->config.wrap_bottom : (uint8_t)((sm->pc + 1U) & 31U);
     }
-    if (source != EXEC_FORCED) {
+    if (source != PIO_ORIGIN_HOST) {
         sm->delay = result.delay;
     }
 }
 
-void pio_sm_cycle(pio_sim_t *pio, uint8_t idx)
+pio_origin_t pio_sm_cycle(pio_sim_t *pio, uint8_t idx)
 {
     pio_sm_t *sm = &pio->sm[idx];
+    pio_origin_t source = PIO_ORIGIN_NONE;
     if (!sm->forced && sm->delay > 0U) {
         sm->delay--;
         sm->step = PIO_STEP_DELAY;
     } else {
         uint16_t word = pio_sim_sm_get_instruction(pio, idx);
-        exec_source_t source = EXEC_FETCHED;
+        source = PIO_ORIGIN_FETCH;
         if (sm->exec_pending) {
-            source = sm->forced ? EXEC_FORCED : EXEC_INJECTED;
+            source = sm->forced ? PIO_ORIGIN_HOST : PIO_ORIGIN_EXEC;
             /* Consume first so a nested MOV/OUT EXEC can issue again. */
             sm->exec_pending = false;
         } else if (!pio->insn_used[sm->pc & 31U]) {
             pio->unwritten_fetches++;
         }
         execute(pio, idx, word, source);
-        if (source == EXEC_FORCED || (word >> 13U) == PIO_OP_OUT) {
-            return;
+        if (source == PIO_ORIGIN_HOST || (word >> 13U) == PIO_OP_OUT) {
+            return source;
         }
     }
     if (autopull_due(sm)) {
         (void)pio_osr_refill(sm);
     }
+    return source;
 }
 
 void pio_sim_sm_exec(pio_sim_t *pio, uint8_t sm, uint16_t insn)
@@ -610,7 +607,7 @@ void pio_sim_sm_exec(pio_sim_t *pio, uint8_t sm, uint16_t insn)
     }
     s->stalled = false;
     pio_pads_begin(s);
-    execute(pio, idx, insn, EXEC_FORCED);
+    execute(pio, idx, insn, PIO_ORIGIN_HOST);
     pio_pads_commit(pio, (uint8_t)(1U << idx));
     pio_pads_resolve(pio->pads);
     if (s->step == PIO_STEP_COMMIT && pio->on_insn != NULL) {

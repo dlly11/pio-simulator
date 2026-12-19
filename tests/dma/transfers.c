@@ -267,6 +267,93 @@ static void test_cross_pio_transfer_in_group(void)
 
 static pio_chip_t chip; /* file scope: too large for the test stack */
 
+static void test_chip_dma_pauses_fifo_writes_until_the_original_block_returns(void)
+{
+    pio_chip_init(&chip);
+    pio_sim_t *blocks[PIO_SIM_NUM_PIO];
+    for (uint8_t i = 0; i < PIO_SIM_NUM_PIO; i++) {
+        blocks[i] = pio_chip_pio(&chip, i);
+    }
+    uint32_t data[] = {17, 29};
+    dma_channel_config c = pio_dma_channel_get_default_config(0);
+    TEST_ASSERT_TRUE(pio_dma_channel_try_configure(&chip.dma, 0, &c, pio_dma_addr_txf(0, 0),
+                                                   pio_dma_addr_mem(data), 2, true));
+    pio_chip_tick(&chip);
+
+    /* PIO1 becomes the first clocked block but keeps its DMA slot. */
+    pio_sim_group_t moved;
+    pio_sim_group_init(&moved, blocks, 1);
+    c = pio_dma_channel_get_default_config(1);
+    channel_config_set_dreq(&c, PIO_DMA_DREQ_PIO_TX(1, 0));
+    TEST_ASSERT_TRUE(pio_dma_channel_try_configure(&chip.dma, 1, &c, pio_dma_addr_txf(1, 0),
+                                                   pio_dma_addr_mem(data), 1, true));
+    pio_chip_run(&chip, 3);
+    TEST_ASSERT_EQUAL_UINT8(1, pio_sim_sm_get_tx_fifo_level(blocks[0], 0));
+    TEST_ASSERT_EQUAL_UINT8(1, pio_sim_sm_get_tx_fifo_level(blocks[1], 0));
+    TEST_ASSERT_TRUE(pio_dma_channel_is_busy(&chip.dma, 0));
+    TEST_ASSERT_EQUAL_UINT32(1, pio_dma_channel_get_trans_count(&chip.dma, 0));
+    TEST_ASSERT_EQUAL_UINT32(2, pio_dma_get_intr(&chip.dma));
+
+    pio_sim_group_init_shared(&chip.grp, blocks, PIO_SIM_NUM_PIO);
+    pio_chip_tick(&chip);
+    TEST_ASSERT_FALSE(pio_dma_channel_is_busy(&chip.dma, 0));
+    TEST_ASSERT_EQUAL_UINT32(3, pio_dma_get_intr(&chip.dma));
+    for (unsigned i = 0; i < 2; i++) {
+        pio_sim_sm_exec(blocks[0], 0, pio_sim_encode_pull(false, true));
+        TEST_ASSERT_EQUAL_UINT32(data[i], pio_sim_sm_get_osr(blocks[0], 0));
+    }
+}
+
+static void test_chip_dma_ignores_detached_rx_and_pacing_requests(void)
+{
+    pio_chip_init(&chip);
+    pio_sim_t *block = pio_chip_pio(&chip, 1);
+    pio_sim_sm_exec(block, 0, pio_sim_encode_push(false, true));
+    uint32_t src = 7, dst = UINT32_MAX;
+    dma_channel_config c = pio_dma_channel_get_default_config(0);
+    TEST_ASSERT_TRUE(pio_dma_channel_try_configure(&chip.dma, 0, &c, pio_dma_addr_mem(&dst),
+                                                   pio_dma_addr_rxf(1, 0), 1, true));
+    /* A PIO request can pace a transfer with no FIFO endpoint. */
+    c = pio_dma_channel_get_default_config(1);
+    channel_config_set_dreq(&c, PIO_DMA_DREQ_PIO_TX(1, 0));
+    TEST_ASSERT_TRUE(pio_dma_channel_try_configure(&chip.dma, 1, &c, pio_dma_addr_mem(&dst),
+                                                   pio_dma_addr_mem(&src), 1, true));
+    pio_sim_group_t moved;
+    pio_sim_group_init_shared(&moved, &block, 1);
+    TEST_ASSERT_FALSE(pio_dma_tick(&chip.dma));
+    pio_sim_group_deinit(&moved);
+    TEST_ASSERT_FALSE(pio_dma_tick(&chip.dma));
+    TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, dst);
+    TEST_ASSERT_EQUAL_UINT8(1, pio_sim_sm_get_rx_fifo_level(block, 0));
+    TEST_ASSERT_EQUAL_UINT32(0, pio_dma_get_intr(&chip.dma));
+    pio_dma_channel_abort_mask(&chip.dma, 3);
+}
+
+static void test_chip_dma_rejects_detached_slots_but_explicit_dma_stays_connected(void)
+{
+    pio_chip_init(&chip);
+    pio_sim_t *block = pio_chip_pio(&chip, 1);
+    pio_dma_init(&dma, &block, 1);
+    pio_sim_group_deinit(&chip.grp);
+    uint32_t src = 42, dst = 0;
+    pio_dma_addr_t r = pio_dma_addr_mem(&src);
+    pio_dma_addr_t w = pio_dma_addr_mem(&dst);
+    dma_channel_config c = pio_dma_channel_get_default_config(0);
+    TEST_ASSERT_FALSE(
+        pio_dma_channel_try_configure(&chip.dma, 0, &c, pio_dma_addr_txf(1, 0), r, 1, true));
+    TEST_ASSERT_FALSE(
+        pio_dma_channel_try_configure(&chip.dma, 0, &c, w, pio_dma_addr_rxf(1, 0), 1, true));
+    channel_config_set_dreq(&c, PIO_DMA_DREQ_PIO_RX(1, 0));
+    TEST_ASSERT_FALSE(pio_dma_channel_try_configure(&chip.dma, 0, &c, w, r, 1, true));
+    TEST_ASSERT_FALSE(pio_dma_channel_is_busy(&chip.dma, 0));
+
+    channel_config_set_dreq(&c, PIO_DMA_DREQ_PIO_TX(0, 0));
+    TEST_ASSERT_TRUE(
+        pio_dma_channel_try_configure(&dma, 0, &c, pio_dma_addr_txf(0, 0), r, 1, true));
+    TEST_ASSERT_TRUE(pio_dma_tick(&dma));
+    TEST_ASSERT_EQUAL_UINT8(1, pio_sim_sm_get_tx_fifo_level(block, 0));
+}
+
 static void test_chip_loopback_dma_pin_dma(void)
 {
     /* Whole-chip path: DMA -> PIO0 TX -> pin 0 (via FUNCSEL) -> PIO1 input ->
@@ -471,6 +558,9 @@ int main(void)
     RUN_TEST(test_transfer_size_out_of_range_clamped);
     RUN_TEST(test_transfer_size_out_of_range_raw_config_clamped);
     RUN_TEST(test_cross_pio_transfer_in_group);
+    RUN_TEST(test_chip_dma_pauses_fifo_writes_until_the_original_block_returns);
+    RUN_TEST(test_chip_dma_ignores_detached_rx_and_pacing_requests);
+    RUN_TEST(test_chip_dma_rejects_detached_slots_but_explicit_dma_stays_connected);
     RUN_TEST(test_chip_loopback_dma_pin_dma);
     return UNITY_END();
 }

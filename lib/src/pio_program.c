@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-#include "pio_asm.h"
+#include "pio_asm_internal.h"
 
 #include <stddef.h>
 
@@ -119,7 +119,7 @@ int pio_sim_add_program_and_init_sm(pio_sim_t *pio, uint8_t sm, const pio_progra
     return offset;
 }
 
-bool pio_sim_remove_program(pio_sim_t *pio, const pio_program_t *prog, uint8_t offset)
+bool pa_program_loaded(const pio_sim_t *pio, const pio_program_t *prog, uint8_t offset)
 {
     if (!loadable(pio, prog, offset) || pio->program_length[offset] != prog->count) {
         return false;
@@ -128,6 +128,14 @@ bool pio_sim_remove_program(pio_sim_t *pio, const pio_program_t *prog, uint8_t o
         if (pio->insn[offset + i] != relocate(pio, prog->insns[i], offset)) {
             return false;
         }
+    }
+    return true;
+}
+
+bool pio_sim_remove_program(pio_sim_t *pio, const pio_program_t *prog, uint8_t offset)
+{
+    if (!pa_program_loaded(pio, prog, offset)) {
+        return false;
     }
     pio->program_length[offset] = 0;
     for (uint8_t i = 0; i < prog->count; i++) {
@@ -174,9 +182,8 @@ bool pio_asm_load_program_at_origin(pio_sim_t *pio, uint8_t sm, const pio_progra
 static void apply_directives(const pio_program_t *prog, pio_sm_config *c)
 {
     if (prog->has_clock_div) {
-        /* pioasm generates an integer/fraction pair by truncation. */
-        if (prog->clock_div >= 1.0 && prog->clock_div < 65536.0) {
-            uint32_t fixed = (uint32_t)((float)prog->clock_div * 256.0F);
+        uint32_t fixed = pa_clock_div_fixed(prog->clock_div);
+        if (fixed != 0U) {
             sm_config_set_clkdiv_int_frac(c, (uint16_t)(fixed >> 8U), (uint8_t)fixed);
         }
     }

@@ -1,0 +1,25 @@
+; SPDX-License-Identifier: MIT
+; Open-drain address write. Use SDA on GPIO 0, SCL on GPIO 1 and pull up both
+; pins. Put the wire byte (address and direction) at the top of the TX word.
+; RX receives the ninth bit, zero for ACK and one for NACK.
+.program write_address
+.side_set 1 pindirs
+.out 1 left
+.in 32 left
+.set 1
+
+    pull             side 0
+    mov osr, ~osr    side 0     ; set a direction bit to drive low
+    set pindirs, 1   side 0 [3] ; START
+    set x, 7         side 1 [2]
+bitloop:
+    out pindirs, 1   side 1 [2]
+    nop              side 0 [4]
+    jmp x-- bitloop  side 1 [2]
+    set pindirs, 0   side 1 [3] ; release SDA for the target
+    nop              side 0 [4]
+    in pins, 1       side 0 [1] ; sample ACK
+    set pindirs, 1   side 1 [3]
+    nop              side 0 [4]
+    set pindirs, 0   side 0 [3] ; STOP
+    push             side 0

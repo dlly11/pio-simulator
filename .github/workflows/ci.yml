@@ -33,7 +33,7 @@ jobs:
         run: >
           cmake -B build -G Ninja -DCMAKE_C_COMPILER=${{ matrix.cc }}
           -DPIO_SIM_PLATFORM=${{ matrix.platform }} -DPIO_SIM_BUILD_TESTS=ON
-          -DPIO_SIM_STRICT=${{ matrix.cc == 'clang-21' && 'ON' || 'OFF' }}
+          -DPIO_SIM_BUILD_CLI=ON -DPIO_SIM_STRICT=${{ matrix.cc == 'clang-21' && 'ON' || 'OFF' }}
       - name: Build
         run: cmake --build build
       - name: Test
@@ -65,7 +65,7 @@ jobs:
           cmake -B build-san -G Ninja
           -DCMAKE_C_COMPILER=clang-21
           -DPIO_SIM_PLATFORM=${{ matrix.platform }}
-          -DPIO_SIM_BUILD_TESTS=ON -DPIO_SIM_BUILD_EXAMPLES=ON
+          -DPIO_SIM_BUILD_TESTS=ON -DPIO_SIM_BUILD_EXAMPLES=ON -DPIO_SIM_BUILD_CLI=ON
           -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all"
       - name: Build
         run: cmake --build build-san
@@ -107,7 +107,7 @@ jobs:
         run: >
           cmake -B build -G Ninja -DPIOASM_EXECUTABLE="$PWD/build-pioasm/pioasm"
           -DPIO_SIM_PICO_EXAMPLES_DIR="$PWD/pico-examples"
-          -DPIO_SIM_PICO_SDK_DIR="$PWD/pico-sdk" -DPIO_SIM_BUILD_TESTS=ON
+          -DPIO_SIM_PICO_SDK_DIR="$PWD/pico-sdk" -DPIO_SIM_BUILD_TESTS=ON -DPIO_SIM_BUILD_CLI=ON
           -DPIO_SIM_PLATFORM=${{ matrix.platform }}
       - name: Build
         run: cmake --build build
@@ -134,7 +134,7 @@ jobs:
         run: >
           cmake -B build -G Ninja
           -DPIO_SIM_PLATFORM=${{ matrix.platform }}
-          -DPIO_SIM_BUILD_TESTS=ON -DPIO_SIM_BUILD_EXAMPLES=ON
+          -DPIO_SIM_BUILD_TESTS=ON -DPIO_SIM_BUILD_EXAMPLES=ON -DPIO_SIM_BUILD_CLI=ON
           -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
       - name: Check compiled project sources
         run: |
@@ -154,7 +154,7 @@ jobs:
           sudo bash /tmp/llvm.sh 21 all
       - name: Check formatting
         run: |
-          find lib tests examples -type f \( -name '*.c' -o -name '*.cpp' -o -name '*.h' \) \
+          find lib tests examples tools -type f \( -name '*.c' -o -name '*.cpp' -o -name '*.h' \) \
             -print0 | xargs -0 clang-format-21 --dry-run --Werror
 
   fuzz:
@@ -163,7 +163,7 @@ jobs:
       fail-fast: false
       matrix:
         platform: [RP2350, RP2040]
-        target: [fuzz_pio_asm, fuzz_pio_sim, fuzz_pio_dma]
+        target: [fuzz_pio_asm, fuzz_pio_sim, fuzz_pio_dma, fuzz_pio_wire]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -185,6 +185,7 @@ jobs:
           case "${{ matrix.target }}" in
             fuzz_pio_sim) corpus=tests/fuzz_corpus_sim ;;
             fuzz_pio_dma) corpus=tests/fuzz_corpus_dma ;;
+            fuzz_pio_wire) corpus=tests/fuzz_corpus_wire ;;
             *)            corpus=tests/fuzz_corpus ;;
           esac
           seeds=("$corpus")
@@ -218,7 +219,7 @@ jobs:
           mkdir -p prof
           for plat in RP2040 RP2350; do
             cmake -B "build-$plat" -G Ninja -DCMAKE_C_COMPILER=clang-21 \
-              -DPIO_SIM_PLATFORM="$plat" -DPIO_SIM_BUILD_TESTS=ON -DPIO_SIM_COVERAGE=ON
+              -DPIO_SIM_PLATFORM="$plat" -DPIO_SIM_BUILD_TESTS=ON -DPIO_SIM_COVERAGE=ON -DPIO_SIM_BUILD_CLI=ON
             cmake --build "build-$plat"
             ( cd "build-$plat" && LLVM_PROFILE_FILE="$GITHUB_WORKSPACE/prof/$plat-%p-%m.profraw" \
               ctest --output-on-failure )
@@ -231,13 +232,13 @@ jobs:
           for plat in RP2040 RP2350; do
             llvm-profdata-21 merge -sparse prof/"$plat"-*.profraw -o "$plat.profdata"
             args=(-instr-profile="$plat.profdata" -ignore-filename-regex='/(tests|third_party)/')
-            for exe in "build-$plat"/tests/{test_pio_*,pio_trace}; do
+            for exe in "build-$plat"/tests/{test_pio_*,pio_trace} "build-$plat/pio-sim"; do
               if [[ -f "$exe" && -x "$exe" ]]; then
                 args+=(-object "$exe")
               fi
             done
             {
-              echo "### $plat library coverage"
+              echo "### $plat library and CLI coverage"
               echo '```'
               llvm-cov-21 report "${args[@]}"
               echo '```'
@@ -266,9 +267,13 @@ jobs:
       - name: Install pio_sim to a prefix
         run: |
           cmake -B build -G Ninja -DPIO_SIM_PLATFORM=${{ matrix.platform }} \
-            -DPIO_SIM_BUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX="$PWD/prefix"
+            -DPIO_SIM_BUILD_TESTS=OFF -DPIO_SIM_BUILD_CLI=ON -DCMAKE_INSTALL_PREFIX="$PWD/prefix"
           cmake --build build
           cmake --install build
+          ./prefix/bin/pio-sim tests/pio/uart_tx.pio --cycles 17 --tx 65 --commit-label bitloop
+          printf 'break bitloop\ncontinue\ndelete all\ncontinue\nquit\n' |
+            ./prefix/bin/pio-sim tests/pio/uart_tx.pio --debug --cycles 100 \
+              --out 0,1 --side 0 --drive 0 --tx 65 --expect-uart 0,8,0x41
       - name: Build and run independent C and C++ find_package consumers
         run: |
           for lang in C CXX; do
@@ -339,11 +344,11 @@ jobs:
           cmake -S pico-sdk/tools/pioasm -B build-asm -G Ninja \
             -DPIOASM_VERSION_STRING="${{ matrix.sdk }}" -DCMAKE_CXX_FLAGS="-include cstdint"
           cmake --build build-asm
-          cmake --install build-asm --prefix "$PWD/tools"
+          cmake --install build-asm --prefix "$PWD/pioasm-install"
           for board in pico pico2; do
             cmake -S tests/hardware/firmware -B "build-$board" -G Ninja \
               -DPICO_BOARD="$board" -DPICO_SDK_PATH="$PWD/pico-sdk" -DPICO_NO_PICOTOOL=1 \
-              -Dpioasm_DIR="$PWD/tools/lib/cmake/pioasm"
+              -Dpioasm_DIR="$PWD/pioasm-install/lib/cmake/pioasm"
             cmake --build "build-$board"
           done
 
@@ -364,7 +369,7 @@ jobs:
               --suppressions-list=.cppcheck-suppressions \
               -DPIO_SIM_PIO_VERSION=$ver \
               -I lib/include -I lib/config -I lib/src \
-              lib/src lib/include
+              lib/src lib/include tools
           done
 
   doc-coverage:

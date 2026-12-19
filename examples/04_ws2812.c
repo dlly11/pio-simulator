@@ -33,6 +33,10 @@ int main(void)
     for (unsigned i = 0; i < 2; i++) {
         CHECK(pio_sim_sm_put(&pio, 0, pixels[i] << 8U));
     }
+    pio_wire_capture_t capture;
+    pio_wire_sample_t samples[98];
+    CHECK(pio_wire_capture_begin(&capture, &pio, samples, 98, 1));
+    pio_sim_set_cycle_trace(&pio, pio_wire_capture_sample, &capture);
     pio_sim_sm_set_enabled(&pio, 0, true);
     const pio_breakpoint_t edge = {PIO_BREAK_PIN_CHANGE, 0, 0};
     uint64_t period = pio_clk_ns_to_ticks(&clk, BIT_NS);
@@ -60,6 +64,16 @@ int main(void)
     CHECK(pio_sim_run_until(&pio, &edge, 1, reset).status == PIO_RUN_LIMIT);
     CHECK(pio_sim_sm_get_stall_reason(&pio, 0) == PIO_STALL_TX);
     CHECK(!pio_sim_get_pin(&pio, 0));
+    const pio_ws2812_format_t format = {0,
+                                        (uint32_t)pio_clk_ns_to_ticks(&clk, 375),
+                                        (uint32_t)pio_clk_ns_to_ticks(&clk, 875),
+                                        (uint32_t)period,
+                                        (uint32_t)reset,
+                                        1};
+    pio_wire_result_t result =
+        pio_ws2812_decode(&format, pio_wire_capture_trace(&capture), decoded, 2);
+    CHECK(result.status == PIO_WIRE_OK && result.count == 2);
+    CHECK(decoded[0] == pixels[0] && decoded[1] == pixels[1]);
     printf("Pixels %06X and %06X at 800 kbit/s, then 300 us low.\n", decoded[0], decoded[1]);
     return 0;
 }

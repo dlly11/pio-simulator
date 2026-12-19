@@ -20,6 +20,18 @@ extern "C" {
  * or insufficient space. A 64-byte buffer always suffices. */
 bool pio_sim_disassemble(uint16_t word, const pio_sm_config *config, char *text, size_t size);
 
+/** Format a loaded or injected word with this machine's side-set layout
+ * and the block's absolute WAIT GPIO numbering. */
+bool pio_sim_sm_disassemble(const pio_sim_t *pio, uint8_t sm, uint16_t word, char *text,
+                            size_t size);
+
+/** Inspect a queued TX word without consuming it or changing debug flags.
+ * Index zero is the oldest word. Invalid requests leave the destination unchanged. */
+bool pio_sim_sm_peek_tx(const pio_sim_t *pio, uint8_t sm, uint8_t index, uint32_t *word);
+/** Inspect an RX word in FIFO order with the same rules as pio_sim_sm_peek_tx.
+ * An indexed RX slot is not a queued word. */
+bool pio_sim_sm_peek_rx(const pio_sim_t *pio, uint8_t sm, uint8_t index, uint32_t *word);
+
 /** Describe the current stall, including the instruction and fetch address.
  * WAIT GPIO shows the absolute pin for the block's current GPIO base.
  * Returns false if the SM is running, the index is invalid or the buffer is too small. */
@@ -85,14 +97,16 @@ bool pio_sim_set_stimulus(pio_sim_t *pio, const pio_stimulus_t *events, size_t c
 
 /** Breakpoints are sampled before the first tick and after each complete tick. */
 typedef enum {
-    PIO_BREAK_PC,          /**< SM PC equals value. */
-    PIO_BREAK_STALL,       /**< SM stalled. Zero matches any reason, else a pio_stall_t. */
-    PIO_BREAK_RX_READY,    /**< SM has a readable word. */
-    PIO_BREAK_TX_EMPTY,    /**< SM TX FIFO empty. */
-    PIO_BREAK_IRQ,         /**< PIO IRQ flag equals value (0 or 1). */
-    PIO_BREAK_PIN,         /**< Pad level equals value (0 or 1). */
-    PIO_BREAK_PIN_CHANGE,  /**< Pad differs from its level at the start of the run. */
-    PIO_BREAK_DMA_COMPLETE /**< Chip only. Channel finished a transfer block during this run. */
+    PIO_BREAK_PC,           /**< SM PC equals value. */
+    PIO_BREAK_STALL,        /**< SM stalled. Zero matches any reason, else a pio_stall_t. */
+    PIO_BREAK_RX_READY,     /**< SM has a readable word. */
+    PIO_BREAK_TX_EMPTY,     /**< SM TX FIFO empty. */
+    PIO_BREAK_IRQ,          /**< PIO IRQ flag equals value (0 or 1). */
+    PIO_BREAK_PIN,          /**< Pad level equals value (0 or 1). */
+    PIO_BREAK_PIN_CHANGE,   /**< Pad differs from its level at the start of the run. */
+    PIO_BREAK_DMA_COMPLETE, /**< Chip only. Channel finished a transfer block during this run. */
+    PIO_BREAK_EXECUTE,      /**< SM attempted a fetch at value this clock, including a stall. */
+    PIO_BREAK_COMMIT        /**< SM completed a fetched instruction at value this clock. */
 } pio_break_kind_t;
 
 /** One stop condition. */
@@ -102,7 +116,8 @@ typedef struct {
     uint8_t value;         /**< Expected value, ignored for unconditional events. */
 } pio_breakpoint_t;
 
-/** A condition on one block of a chip. DMA and pads are shared by all blocks. */
+/** A condition on one block of a chip. Pin conditions use that block's pads.
+ * DMA completion refers to the chip's controller. */
 typedef struct {
     uint8_t block;          /**< PIO block index. */
     pio_breakpoint_t point; /**< Stop condition. */
@@ -125,7 +140,7 @@ typedef struct {
 /** Run a standalone block for up to max_ticks clocks, checking all breakpoints. */
 pio_run_result_t pio_sim_run_until(pio_sim_t *pio, const pio_breakpoint_t *points, size_t count,
                                    uint64_t max_ticks);
-/** Advance all blocks and DMA, watching breakpoints on one block. */
+/** Advance the chip group and DMA, watching breakpoints on one block. */
 pio_run_result_t pio_chip_run_until(pio_chip_t *chip, uint8_t block, const pio_breakpoint_t *points,
                                     size_t count, uint64_t max_ticks);
 /** Watch several PIO blocks and DMA in one bounded run. The first matching

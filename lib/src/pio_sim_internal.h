@@ -111,7 +111,6 @@ static inline bool pio_fifo_shift_valid(pio_fifo_join_t join, bool autopush)
 
 bool pio_osr_refill(pio_sm_t *sm);
 bool pio_isr_drain(pio_sm_t *sm);
-void pio_sm_cycle(pio_sim_t *pio, uint8_t idx);
 void pio_irq_write(pio_sim_t *pio, uint8_t irq, bool set);
 
 /* 32-bit bit-order reversal (MOV ::/bit-reverse op and the assembler's `::`

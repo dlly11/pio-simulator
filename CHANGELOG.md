@@ -5,7 +5,7 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] (0.5.0)
+## [Unreleased] (0.6.0)
 
 ### Fixed
 
@@ -35,9 +35,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   state machine's divider, preventing a burst of extra instructions.
 - Remove moved PIO blocks from the old group's tick order, shared GPIO
   drivers and RP2350 IRQ ring. Preserve the other blocks' GPIO functions.
+- Pause chip DMA transfers that depend on a moved block until it rejoins.
+  Keep FIFO and DREQ numbers stable for the remaining blocks.
+- Compare pin-change breakpoints against each watched block's starting
+  levels when blocks use separate pads.
+- Apply the same pioasm rounding rules to `.clock_div` when creating a
+  configuration and when updating an existing one.
 - Release instruction memory after failed setup in the shared-memory guide.
 
 ### Added
+
+- Optional `pio-sim` command for running a named program, driving GPIOs,
+  checking pins and FIFOs, and writing a VCD or CSV execution profile.
+- Interactive `pio-sim --debug` sessions with clock and instruction stepping,
+  source and disassembly views, editable breakpoints, FIFO inspection and
+  host commands. Scripts can supply commands on standard input.
+- Whole-run CLI assertions for UART, SPI, I²C and WS2812. Check complete
+  frames, byte counts, acknowledgements, pixel values and edge timings.
+  Configure pull-ups and output shifting directly on the command line.
+- Source maps, exported assembler constants and breakpoints for fetched
+  attempts and commits. The clock recorder distinguishes fetches, injected
+  instructions and forced retries even when hooks change the machine.
+- Whole-chip snapshots and VCD traces with pre-DMA FIFO depths, request
+  levels, arbitration results, transferred data and interrupt status.
+- Scheduled host operations, rolling waveform history and GPIO contention
+  reports with per-machine writer masks.
+- UART, SPI, I²C and WS2812 generators and decoders, compact wire captures,
+  logic analyser CSV replay and per-edge comparison with clock tolerance.
 
 - Program placement and removal, SM claims, checked setup, GPIO initialisation
   and opt-in strict index validation. Check host access to indexed RX slots.

@@ -15,6 +15,7 @@ void pio_chip_init(pio_chip_t *c)
     }
     pio_sim_group_init_shared(&c->grp, ptrs, PIO_SIM_NUM_PIO);
     pio_dma_init(&c->dma, ptrs, PIO_SIM_NUM_PIO);
+    c->dma.pio_group = &c->grp;
     pio_clk_init_default(&c->clk);
 }
 

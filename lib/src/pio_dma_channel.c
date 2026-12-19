@@ -151,24 +151,28 @@ static bool valid_endpoint(const pio_dma_t *d, const pio_dma_addr_t *addr, pio_d
     if (addr->kind == PIO_DMA_ADDR_MEM) {
         return addr->mem != NULL;
     }
-    return addr->kind == fifo && addr->sm < PIO_SIM_NUM_SM && addr->pio_index < d->pio_count &&
-           d->pio[addr->pio_index] != NULL;
+    return addr->kind == fifo && addr->sm < PIO_SIM_NUM_SM && addr->pio_index < d->pio_count;
 }
 
 /* Checked configuration and the transfer engine accept the same endpoints.
  * Only narrow RX FIFO reads can select a nonzero byte lane. */
-bool pio_dma_endpoints_valid(const pio_dma_t *d, pio_dma_size_t size, const pio_dma_addr_t *read,
-                             const pio_dma_addr_t *write)
+pio_dma_decision_t pio_dma_endpoints_status(const pio_dma_t *d, pio_dma_size_t size,
+                                            const pio_dma_addr_t *read, const pio_dma_addr_t *write)
 {
-    if (!valid_endpoint(d, read, PIO_DMA_ADDR_PIO_RXF) ||
+    bool valid_lane =
+        read->byte_offset == 0U ||
+        (read->kind == PIO_DMA_ADDR_PIO_RXF && ((size == DMA_SIZE_8 && read->byte_offset < 4U) ||
+                                                (size == DMA_SIZE_16 && read->byte_offset == 2U)));
+    if ((unsigned)size > (unsigned)DMA_SIZE_32 || !valid_lane ||
+        !valid_endpoint(d, read, PIO_DMA_ADDR_PIO_RXF) ||
         !valid_endpoint(d, write, PIO_DMA_ADDR_PIO_TXF) || write->byte_offset != 0U) {
-        return false;
+        return PIO_DMA_INVALID;
     }
-    if (read->byte_offset == 0U) {
-        return true;
+    if ((read->kind != PIO_DMA_ADDR_MEM && !dma_pio_attached(d, read->pio_index)) ||
+        (write->kind != PIO_DMA_ADDR_MEM && !dma_pio_attached(d, write->pio_index))) {
+        return PIO_DMA_DETACHED;
     }
-    return read->kind == PIO_DMA_ADDR_PIO_RXF && ((size == DMA_SIZE_8 && read->byte_offset < 4U) ||
-                                                  (size == DMA_SIZE_16 && read->byte_offset == 2U));
+    return PIO_DMA_READY;
 }
 
 bool pio_dma_channel_try_configure(pio_dma_t *d, uint8_t ch, const dma_channel_config *c,
@@ -178,7 +182,7 @@ bool pio_dma_channel_try_configure(pio_dma_t *d, uint8_t ch, const dma_channel_c
     if (d == NULL || c == NULL || ch >= PIO_SIM_DMA_NUM_CHANNELS || d->ch[ch].busy ||
         (unsigned)c->data_size > (unsigned)DMA_SIZE_32 || c->ring_size > DMA_RING_SIZE_MAX ||
         c->chain_to >= PIO_SIM_DMA_NUM_CHANNELS ||
-        !pio_dma_endpoints_valid(d, c->data_size, &read_addr, &write_addr)) {
+        pio_dma_endpoints_status(d, c->data_size, &read_addr, &write_addr) != PIO_DMA_READY) {
         return false;
     }
 #if PIO_SIM_HAS_DMA_MODES
@@ -194,7 +198,7 @@ bool pio_dma_channel_try_configure(pio_dma_t *d, uint8_t ch, const dma_channel_c
     }
     uint8_t block = c->treq_sel / 8U;
     if (c->treq_sel > PIO_DMA_TREQ_FORCE ||
-        (c->treq_sel < PIO_DMA_TREQ_TIMER(0) && (block >= d->pio_count || d->pio[block] == NULL))) {
+        (c->treq_sel < PIO_DMA_TREQ_TIMER(0) && !dma_pio_attached(d, block))) {
         return false;
     }
     pio_dma_channel_configure(d, ch, c, write_addr, read_addr, trans_count, trigger);

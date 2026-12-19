@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "pio_debug.h"
+#include "pio_observe.h"
 #include "pio_sim_internal.h"
 
 void pio_sim_capture(const pio_sim_t *pio, pio_sim_snapshot_t *sample)
@@ -87,6 +88,8 @@ void pio_apply_events(pio_sim_t *pio)
 static bool valid_point(const pio_breakpoint_t *point, bool on_chip)
 {
     switch (point->kind) {
+    case PIO_BREAK_EXECUTE:
+    case PIO_BREAK_COMMIT:
     case PIO_BREAK_PC:
         return point->index < PIO_SIM_NUM_SM && point->value < PIO_SIM_INSN_COUNT;
     case PIO_BREAK_STALL:
@@ -107,12 +110,18 @@ static bool valid_point(const pio_breakpoint_t *point, bool on_chip)
 }
 
 static bool matched(const pio_sim_t *pio, const pio_breakpoint_t *point, uint64_t initial,
-                    uint32_t completed)
+                    uint32_t completed, const pio_block_tick_t *tick)
 {
     uint8_t i = point->index;
     switch (point->kind) {
     case PIO_BREAK_PC:
         return pio_sim_sm_get_pc(pio, i) == point->value;
+    case PIO_BREAK_EXECUTE:
+    case PIO_BREAK_COMMIT:
+        return tick != NULL && tick->action[i].origin == PIO_ORIGIN_FETCH &&
+               tick->action[i].pc == point->value &&
+               (tick->action[i].step == PIO_STEP_COMMIT ||
+                (point->kind == PIO_BREAK_EXECUTE && tick->action[i].step == PIO_STEP_STALL));
     case PIO_BREAK_STALL:
         return pio_sim_sm_is_stalled(pio, i) &&
                (point->value == 0U || pio_sim_sm_get_stall_reason(pio, i) == point->value);
@@ -130,6 +139,14 @@ static bool matched(const pio_sim_t *pio, const pio_breakpoint_t *point, uint64_
         return (completed & (UINT32_C(1) << i)) != 0U;
     }
     return false;
+}
+
+bool pio_sim_breakpoint_matches(const pio_sim_t *pio, const pio_breakpoint_t *point,
+                                uint64_t initial_pins, const pio_block_tick_t *tick)
+{
+    return pio != NULL && point != NULL && valid_point(point, false) &&
+           (tick == NULL || tick->end.cycle == pio->cycle) &&
+           matched(pio, point, initial_pins, 0, tick);
 }
 
 /* Normalise either public array one entry at a time. The caller's list can
@@ -158,18 +175,35 @@ static pio_run_result_t run_until(pio_sim_t *standalone, pio_chip_t *chip, break
     if (blocks == NULL || list.count == 0U || (list.single == NULL && list.multi == NULL)) {
         return result;
     }
+    /* Blocks clocked together can have private pads. Capture the starting
+     * levels once per block with a pin-change breakpoint. */
+    uint64_t initial[PIO_SIM_NUM_PIO] = {0};
+    bool captured[PIO_SIM_NUM_PIO] = {false};
+    bool need_actions = false;
     for (size_t i = 0; i < list.count; i++) {
         pio_chip_breakpoint_t entry = breakpoint_at(&list, i);
         if (entry.block >= block_count || !valid_point(&entry.point, chip != NULL)) {
             return result;
         }
+        if (entry.point.kind == PIO_BREAK_EXECUTE || entry.point.kind == PIO_BREAK_COMMIT) {
+            need_actions = true;
+        }
+        if (entry.point.kind == PIO_BREAK_PIN_CHANGE && !captured[entry.block]) {
+            initial[entry.block] = pio_pads_live(blocks[entry.block].pads);
+            captured[entry.block] = true;
+        }
     }
-    uint64_t initial = pio_pads_live(blocks[0].pads);
     uint32_t completed = 0;
+    pio_chip_recorder_t recorder;
+    if (need_actions && chip != NULL) {
+        (void)pio_chip_record_begin(&recorder, chip);
+    }
+    const pio_block_tick_t *ticks = NULL;
     for (;;) {
         for (size_t i = 0; i < list.count; i++) {
             pio_chip_breakpoint_t entry = breakpoint_at(&list, i);
-            if (matched(&blocks[entry.block], &entry.point, initial, completed)) {
+            if (matched(&blocks[entry.block], &entry.point, initial[entry.block], completed,
+                        ticks == NULL ? NULL : &ticks[entry.block])) {
                 result.status = PIO_RUN_HIT;
                 result.breakpoint = i;
                 return result;
@@ -179,7 +213,15 @@ static pio_run_result_t run_until(pio_sim_t *standalone, pio_chip_t *chip, break
             result.status = PIO_RUN_LIMIT;
             return result;
         }
-        if (chip == NULL) {
+        if (need_actions) {
+            if (chip == NULL) {
+                (void)pio_sim_tick_capture(standalone, &recorder.frame.block[0]);
+            } else {
+                (void)pio_chip_record_tick(&recorder);
+                completed = recorder.frame.completed;
+            }
+            ticks = recorder.frame.block;
+        } else if (chip == NULL) {
             pio_sim_tick(standalone);
         } else {
             pio_chip_tick(chip);

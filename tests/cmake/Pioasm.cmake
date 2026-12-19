@@ -97,4 +97,9 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME test_pioasm_grammar COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/asm/check_grammar.py"
         "$<TARGET_FILE:pio_asm_probe>" "${PIOASM_EXECUTABLE}" "${PIO_SIM_PIO_VERSION}")
+    if(PIO_SIM_BUILD_CLI)
+        add_test(NAME test_pioasm_constants COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/asm/check_constants.py"
+            "$<TARGET_FILE:pio-sim>" "${PIOASM_EXECUTABLE}" "${PIO_SIM_PIO_VERSION}")
+    endif()
 endif()

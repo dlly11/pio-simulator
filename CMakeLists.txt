@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.21)
-project(pio_sim VERSION 0.5.0 LANGUAGES C)
+project(pio_sim VERSION 0.6.0 LANGUAGES C)
 
 include(GNUInstallDirs)
 
@@ -34,6 +34,11 @@ set(PIO_SIM_SOURCES
     lib/src/pio_clk.c lib/src/pio_chip.c lib/src/pio_program.c
     lib/src/pio_dma.c lib/src/pio_dma_channel.c lib/src/pio_dma_irq.c lib/src/pio_dma_sniffer.c
     lib/src/pio_resources.c lib/src/pio_debug.c lib/src/pio_disasm.c lib/src/pio_vcd.c
+    lib/src/pio_chip_vcd.c lib/src/pio_vcd_history.c
+    lib/src/pio_wire_encode.c lib/src/pio_wire_decode.c lib/src/pio_wire_capture.c
+    lib/src/pio_wire_format.c
+    lib/src/pio_logic.c lib/src/pio_logic_csv.c
+    lib/src/pio_source.c lib/src/pio_observe.c lib/src/pio_profile.c lib/src/pio_host.c
     lib/src/pio_asm.c lib/src/pio_asm_lexer.c lib/src/pio_asm_expr.c
     lib/src/pio_asm_directive.c lib/src/pio_asm_encode.c)
 option(PIO_SIM_STRICT "Abort on invalid numeric hardware indices" OFF)
@@ -67,6 +72,17 @@ function(pio_sim_warnings target)
     endif()
 endfunction()
 pio_sim_warnings(pio_sim)
+
+option(PIO_SIM_BUILD_CLI "Build the standalone pio-sim command" OFF)
+if(PIO_SIM_BUILD_CLI)
+    add_executable(pio-sim tools/pio_cli.c tools/cli_options.c tools/cli_input.c
+        tools/cli_run.c tools/cli_output.c tools/cli_protocol.c
+        tools/cli_debug.c tools/cli_break.c tools/cli_inspect.c)
+    target_link_libraries(pio-sim PRIVATE pio_sim)
+    target_compile_definitions(pio-sim PRIVATE
+        PIO_CLI_VERSION="${PROJECT_VERSION}" PIO_CLI_TARGET="${PIO_SIM_PLATFORM}")
+    pio_sim_warnings(pio-sim)
+endif()
 
 set(_unity "${PROJECT_SOURCE_DIR}/third_party/unity/src/unity.c")
 set(_test_default OFF)
@@ -107,6 +123,10 @@ endif()
 option(PIO_SIM_INSTALL "Generate install and packaging rules" ${PROJECT_IS_TOP_LEVEL})
 if(PIO_SIM_INSTALL)
     include(CMakePackageConfigHelpers)
+
+    if(PIO_SIM_BUILD_CLI)
+        install(TARGETS pio-sim RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    endif()
 
     install(TARGETS pio_sim EXPORT pio_simTargets
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}

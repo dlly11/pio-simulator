@@ -79,6 +79,7 @@ static pio_breakpoint_t make_point(uint8_t ch, bool standalone)
         break;
     case PIO_BREAK_RX_READY:
     case PIO_BREAK_TX_EMPTY:
+    default: /* Only generate kinds shared by both source trees. */
         break;
     }
     if (choose(42) == 0U) {

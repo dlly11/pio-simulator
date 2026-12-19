@@ -18,6 +18,10 @@ Open `trace.vcd` in a waveform viewer such as GTKWave. Watch the first
 The example uses `pio_vcd_begin_clock` to retain the exact system frequency
 when you change the clock tree. Omit the filename to stream VCD to standard output.
 
+Examples 03, 04, 05 and 08 retain GPIO changes and check the transmitted
+data with the [protocol decoders](../docs/design/protocols.md). Example
+07 uses the UART generator and deliberately corrupts a stop bit.
+
 | Program | What it checks |
 | --- | --- |
 | [01_blink](01_blink.c) | A two-instruction loop produces `11001100` on GPIO 0. |
